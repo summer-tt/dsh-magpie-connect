@@ -291,6 +291,46 @@ for (const transport of transports) {
   })
 }
 
+test('Codex Astra 6.3 draft controls reach the gateway with the exact tier and window budget', async (t) => {
+  const route = { provider, model: 'codex/gpt-6.3-astra' }
+  const directory = mkdtempSync(join(tmpdir(), 'magpie-astra63-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const controls = new SessionControls({
+    config: resolveConfig({ providerId: provider }),
+    store: new SessionControlsStore(join(directory, 'controls.json')),
+    agents: () => undefined,
+    catalogEfforts: () => ['ultra'],
+    draftCatalogStatus: () => 'available',
+    warn: (error) => { throw error },
+  })
+  assert.deepEqual(controls.describeDraft(route), {
+    speed: { options: ['standard', 'fast'], value: 'fast' },
+    contextWindow: { options: [narrowWindow, catalogWindow, wideWindow], value: catalogWindow },
+  })
+  const { baseUrl, calls } = await mockGateway(t)
+  for (const transport of transports) {
+    for (const [contextWindow, budget] of [[narrowWindow, narrowDefault], [catalogWindow, catalogDefault], [wideWindow, wideDefault]] as const) {
+      for (const speed of ['standard', 'fast'] as const) {
+        const sessionId = `astra63-${calls.length}`
+        controls.initializeDraft({ ...route, sessionId, controls: { speed, contextWindow } })
+        const adapter = makeAdapter(baseUrl, transport, {
+          resolveInitiatorSessionId: () => sessionId,
+          resolveSessionControls: controls.resolve.bind(controls),
+        }, route.model)
+        const prepared = await adapter.prepareCall(provider, route.model)
+        assert.equal(prepared.model.context.contextWindow, contextWindow)
+        await finish(prepared.stream(request({ model: route.model, sessionId })))
+        const call = calls.at(-1)!
+        assert.equal(call.endpoint, transport.endpoint)
+        assert.equal(call.body.model, route.model)
+        assert.equal(call.body.service_tier, speed === 'fast' ? 'priority' : undefined)
+        assert.equal(call.body[transport.maxTokensField], budget)
+      }
+    }
+  }
+  assert.equal(calls.length, 12)
+})
+
 test('Group session controls reach Chat Completions with the selected model ID', async (t) => {
   const groupModel = 'group/gpt-6.2-sol-272k-ultrafast'
   const sessionId = 'group-session'
