@@ -123,6 +123,27 @@ test('config enables the GPT-6.2 routes and validates custom options', () => {
   assert.match(issue({ sessionControlRoutes: [{ ...sol, speed: { options: ['fast'], default: 'standard' } }] }), /included/)
 })
 
+test('Codex Astra 6.3 offers Standard and Fast only in draft and bound sessions', async (t) => {
+  const route = { provider: 'magpie', model: 'codex/gpt-6.3-astra' }
+  const f = fixture(statePath(t))
+  const expected = {
+    speed: { options: ['standard', 'fast'], value: 'fast' },
+    contextWindow: { options: [272_000, 500_000, 872_000], value: 500_000 },
+  }
+  assert.throws(() => f.controls.validateDraft({ ...route, controls: { speed: 'ultrafast' } }), { code: 'draft-model-controls-invalid' })
+  assert.deepEqual(selection(f, 'unrelated', { ...route, model: 'group/gpt-6.3-astra' }), {})
+  add(f, stubAgent('astra63', route))
+  assert.deepEqual((await (await send(f, getRequest('astra63', route))).json()).value, expected)
+  assert.equal((await send(f, postRequest('astra63', 'speed', 'standard', route))).status, 200)
+  assert.equal((await send(f, postRequest('astra63', 'speed', 'ultrafast', route))).status, 400)
+  assert.equal(selection(f, 'astra63', route).speed, 'standard')
+  assert.equal((await send(f, postRequest('astra63', 'speed', 'fast', route))).status, 200)
+  for (const options of [['standard', 'fast', 'ultrafast'], ['ultrafast']] as const) {
+    const custom = fixture(statePath(t), { sessionControlRoutes: [{ ...route, speed: { options, default: 'ultrafast' } }] })
+    assert.deepEqual(selection(custom, 'custom', route), options.length === 1 ? {} : { speed: 'fast' })
+  }
+})
+
 test('GPT-6.2 Group routes expose and save controls under their exact model IDs', async (t) => {
   const f = fixture(statePath(t))
   const variants = [

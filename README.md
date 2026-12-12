@@ -19,7 +19,9 @@
 
 ## T3 会话速度与上下文窗口
 
-配合支持会话滑杆的 T3 Model Picker，可在 Magpie 的 `codex/gpt-6.2-sol`、`codex/gpt-6.2-astra` 和对应的 `group/` 路由上调整速度与上下文窗口。两类路由都提供 272K、500K、872K 三个本地窗口。基础路由首次使用时默认为 Fast 和 500K。带窗口和速度后缀的 Group 路由从其名称所示的档位开始，例如 `group/gpt-6.2-sol-500k-ultrafast` 初始为 Ultrafast 和 500K。只带窗口后缀的 Group 路由初始显示 Standard。
+配合支持会话滑杆的 T3 Model Picker，可在 Magpie 上调整速度与上下文窗口。`codex/gpt-6.3-astra` 支持 Standard 和 Fast。`codex/gpt-6.2-sol`、`codex/gpt-6.2-astra` 和对应的 `group/` 路由还支持 Ultrafast。这些路由都提供 272K、500K、872K 三个本地窗口。基础路由首次使用时默认为 Fast 和 500K。
+
+带窗口和速度后缀的 Group 路由从其名称所示的档位开始，例如 `group/gpt-6.2-sol-500k-ultrafast` 初始为 Ultrafast 和 500K。只带窗口后缀的 Group 路由初始显示 Standard。
 
 支持草稿设置的 T3 Model Picker 可以在新会话发出第一条消息前调整速度、推理等级和上下文窗口，首轮请求会采用已选设置。未在草稿中调整的速度和窗口沿用同一 provider 和完整模型 ID 最近一次手动选择，现有会话恢复自己的设置。同一 provider 和模型的子 Agent（含 `subagent_fork`）在创建时复制一次父 Agent 的设置，之后可独立运行。Group 仍由网关按该组的配置路由，实际服务速度也受组成员配置和上游能力影响。
 
@@ -49,7 +51,7 @@ sessionControlRoutes:
     efforts: [low, medium, high]
 ```
 
-如要同时启用 Astra，请在数组中为 `codex/gpt-6.2-astra` 增加一项。省略 `efforts` 时使用目录公布的推理档位。
+如要同时启用 Astra，请为对应的完整模型 ID 增加一项。`magpie` 下的 `codex/gpt-6.3-astra` 会忽略自定义速度列表中的 `ultrafast`。如果只配置了这一档，速度控制会隐藏。省略 `efforts` 时使用目录公布的推理档位。
 
 ## 安装
 

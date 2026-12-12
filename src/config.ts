@@ -133,13 +133,20 @@ function sessionControlRoute(model: string, speed: SessionControlSpeed = 'fast',
   }
 }
 
-const defaultSessionControlRoutes: readonly SessionControlRoute[] = ['gpt-6.2-sol', 'gpt-6.2-astra'].flatMap((model) => [
-  sessionControlRoute(`codex/${model}`),
-  sessionControlRoute(`group/${model}`),
-  ...sessionControlWindows.flatMap((window) => groupRouteSpeeds.map(({ suffix, speed }) =>
-    sessionControlRoute(`group/${model}-${window / 1_000}k${suffix}`, speed, window),
-  )),
-])
+const astra63 = 'codex/gpt-6.3-astra'
+const defaultSessionControlRoutes: readonly SessionControlRoute[] = [
+  {
+    ...sessionControlRoute(astra63),
+    speed: { options: ['standard', 'fast'], default: 'fast' },
+  },
+  ...['gpt-6.2-sol', 'gpt-6.2-astra'].flatMap((model) => [
+    sessionControlRoute(`codex/${model}`),
+    sessionControlRoute(`group/${model}`),
+    ...sessionControlWindows.flatMap((window) => groupRouteSpeeds.map(({ suffix, speed }) =>
+      sessionControlRoute(`group/${model}-${window / 1_000}k${suffix}`, speed, window),
+    )),
+  ]),
+]
 
 export function isSessionControlSpeed(value: unknown): value is SessionControlSpeed {
   return SESSION_CONTROL_SPEEDS.some((speed) => speed === value)
@@ -268,6 +275,14 @@ export function resolveConfig(config: DshMagpieConnectConfig = {}): ResolvedConf
     mcpAgent: typeof config.mcpAgent === 'string' ? config.mcpAgent : defaults.mcpAgent,
     sessionSpeedEnabled: config.sessionSpeedEnabled ?? defaults.sessionSpeedEnabled,
     sessionContextWindowEnabled: config.sessionContextWindowEnabled ?? defaults.sessionContextWindowEnabled,
-    sessionControlRoutes: config.sessionControlRoutes ?? defaults.sessionControlRoutes,
+    sessionControlRoutes: config.sessionControlRoutes?.map((route) => {
+      // Older explicit overrides can include unsupported tiers. Preserve other controls and routes.
+      if (route.provider !== 'magpie' || route.model !== astra63 || !route.speed?.options.includes('ultrafast')) return route
+      const options = route.speed.options.filter(speed => speed !== 'ultrafast')
+      const fallback = options.includes('fast') ? 'fast' : 'standard'
+      return { ...route, speed: options.length === 0 ? undefined : {
+        options, default: route.speed.default === 'ultrafast' ? fallback : route.speed.default,
+      } }
+    }) ?? defaults.sessionControlRoutes,
   }
 }
