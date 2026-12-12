@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -261,9 +262,14 @@ function toRow(id: string, entry: MagpieModelEntry | undefined): CandidateRow {
   }
 }
 
-let currentBackend: SettingsBackend | null = null
-let liveRouteSets = 0
-let routeDisposers: Array<() => void | Promise<void>> | null = null
+type RouteBackend = SettingsBackend & { settingsReady: ReturnType<SettingsStore['read']> }
+interface ConnectionRoutes {
+  generations: RouteBackend[]
+  disposers: Array<() => void | Promise<void>>
+}
+
+let connectionRoutes = new WeakMap<object, ConnectionRoutes>()
+type ResolveBackend = () => RouteBackend
 
 /** 重叠热重载期间等待接管 `ctx.web` 注册权的同 id 后续代条目。 */
 interface PendingSearchWaiter {
@@ -272,22 +278,21 @@ interface PendingSearchWaiter {
 }
 
 /** 当前由本插件活跃实例占用的 `ctx.web` 搜索提供方 id，用于区分同插件旧代与外部插件冲突。 */
-const ownedSearchProviders = new Set<string>()
-const pendingSearchRegistrations = new Map<string, PendingSearchWaiter[]>()
+interface SearchRegistrations {
+  ownedSearchProviders: Set<string>
+  pendingSearchRegistrations: Map<string, PendingSearchWaiter[]>
+}
+let searchRegistrations = new WeakMap<object, SearchRegistrations>()
 
 /** @internal 测试辅助钩子：重置搜索提供方占位记录与等待接管队列。 */
 export function __resetSearchProviders(): void {
-  ownedSearchProviders.clear()
-  pendingSearchRegistrations.clear()
+  searchRegistrations = new WeakMap()
 }
 
 /** @internal Test hook: forget installed routes so the next apply reinstalls. */
 export function __resetSettingsRoutes(): void {
-  currentBackend = null
-  liveRouteSets = 0
-  routeDisposers = null
-  ownedSearchProviders.clear()
-  pendingSearchRegistrations.clear()
+  connectionRoutes = new WeakMap()
+  searchRegistrations = new WeakMap()
 }
 
 function jsonResponse(status: number, payload: unknown): Response {
@@ -329,11 +334,6 @@ function buildModelRows(backend: SettingsBackend): ModelRow[] {
       source: catalog.sourceFor(id),
     }))
     .sort(compareModelRows)
-}
-
-function backendOrThrow(): SettingsBackend {
-  if (!currentBackend) throw new Error('dsh-magpie-connect: settings backend not ready')
-  return currentBackend
 }
 
 /**
@@ -410,17 +410,20 @@ function stripBlankApiKey(backend: SettingsBackend, body: unknown): unknown {
   return rest
 }
 
-async function handleSettingsGet(): Promise<Response> {
+async function handleSettingsGet(backendOrThrow: ResolveBackend): Promise<Response> {
   try {
-    return routeOk(settingsView(backendOrThrow()))
+    const backend = backendOrThrow()
+    await backend.settingsReady
+    return routeOk(settingsView(backend))
   } catch (error) {
     return routeFail(error)
   }
 }
 
-async function handleSettingsPost(request: Request): Promise<Response> {
+async function handleSettingsPost(backendOrThrow: ResolveBackend, request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
+    await backend.settingsReady
     const body = await readRouteBody(request)
     let searchActive: boolean | undefined
     if (body && typeof body === 'object' && 'searchActive' in body) {
@@ -531,7 +534,7 @@ async function handleSettingsPost(request: Request): Promise<Response> {
   }
 }
 
-async function handleModelsGet(): Promise<Response> {
+async function handleModelsGet(backendOrThrow: ResolveBackend): Promise<Response> {
   try {
     const backend = backendOrThrow()
     return routeOk({ models: buildModelRows(backend), snapshot: backend.catalog.snapshot() })
@@ -570,7 +573,7 @@ function hintGatewayFailure(error: unknown): Response {
   return routeFail(hinted)
 }
 
-async function handleTestPost(request: Request): Promise<Response> {
+async function handleTestPost(backendOrThrow: ResolveBackend, request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
     const body = (await readRouteBody(request)) as { baseUrl?: unknown; apiKey?: unknown }
@@ -590,7 +593,7 @@ async function handleTestPost(request: Request): Promise<Response> {
  * nothing: the dialog filters client-side. The origin and key come from the
  * form, so a provider can be filled in one pass instead of save-then-return.
  */
-async function handleDiscoverPost(request: Request): Promise<Response> {
+async function handleDiscoverPost(backendOrThrow: ResolveBackend, request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
     const body = (await readRouteBody(request)) as { baseUrl?: unknown; apiKey?: unknown }
@@ -619,7 +622,7 @@ async function handleDiscoverPost(request: Request): Promise<Response> {
  * into a status kind the popover renders as one localized hint row — never
  * a throw.
  */
-async function handleTraceGet(request: Request): Promise<Response> {
+async function handleTraceGet(backendOrThrow: ResolveBackend, request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
     const session = new URL(request.url).searchParams.get('session') ?? undefined
@@ -635,7 +638,7 @@ async function handleTraceGet(request: Request): Promise<Response> {
  * Serve one Magpie Web provider icon through DSH's same-origin API so the
  * browser does not need a Web Key cookie for `api.lan:3430/icons/...`.
  */
-async function handleIconGet(request: Request): Promise<Response> {
+async function handleIconGet(backendOrThrow: ResolveBackend, request: Request): Promise<Response> {
   const name = new URL(request.url).searchParams.get('name') ?? ''
   if (name === '') return jsonResponse(404, { ok: false, error: 'icon name is required' })
   try {
@@ -660,7 +663,7 @@ async function handleIconGet(request: Request): Promise<Response> {
  * 测试网页搜索配置：使用当前表单（或已保存）的网关地址、Key 及搜索参数
  * 发起一次试探搜索，便于用户在保存前验证 MCP 或指定模型搜索是否可用。
  */
-async function handleSearchTestPost(request: Request): Promise<Response> {
+async function handleSearchTestPost(backendOrThrow: ResolveBackend, request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
     const body = (await readRouteBody(request)) as {
@@ -714,7 +717,7 @@ async function handleSearchTestPost(request: Request): Promise<Response> {
  * 因此即使开关尚未保存、或当前组合没有 `ctx.mcpManager` 也能验证 Hub 是否可达、
  * 列出多少工具、以及它是否已在 Magpie 资源库开启。
  */
-async function handleMcpTestPost(request: Request): Promise<Response> {
+async function handleMcpTestPost(backendOrThrow: ResolveBackend, request: Request): Promise<Response> {
   try {
     const backend = backendOrThrow()
     const body = (await readRouteBody(request)) as { baseUrl?: unknown; apiKey?: unknown }
@@ -736,13 +739,13 @@ async function handleMcpTestPost(request: Request): Promise<Response> {
   }
 }
 
-function routeDefinitions(logger: PluginContext['logger']): RouteDefinition[] {
+function routeDefinitions(logger: PluginContext['logger'], backendOrThrow: ResolveBackend): RouteDefinition[] {
   return [
     {
       path: SETTINGS_API,
       methods: ['GET', 'POST'],
       requestBody: 'buffered',
-      fetch: (request: Request) => (request.method === 'POST' ? handleSettingsPost(request) : handleSettingsGet()),
+      fetch: (request: Request) => (request.method === 'POST' ? handleSettingsPost(backendOrThrow, request) : handleSettingsGet(backendOrThrow)),
     },
     {
       path: SESSION_CONTROLS_API,
@@ -756,122 +759,100 @@ function routeDefinitions(logger: PluginContext['logger']): RouteDefinition[] {
       path: MODELS_API,
       methods: ['GET'],
       requestBody: 'buffered',
-      fetch: () => handleModelsGet(),
+      fetch: () => handleModelsGet(backendOrThrow),
     },
     {
       path: TEST_API,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: (request: Request) => handleTestPost(request),
+      fetch: (request: Request) => handleTestPost(backendOrThrow, request),
     },
     {
       path: DISCOVER_API,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: (request: Request) => handleDiscoverPost(request),
+      fetch: (request: Request) => handleDiscoverPost(backendOrThrow, request),
     },
     {
       path: TRACE_API,
       methods: ['GET'],
       requestBody: 'buffered',
-      fetch: (request: Request) => handleTraceGet(request),
+      fetch: (request: Request) => handleTraceGet(backendOrThrow, request),
     },
     {
       path: ICON_API,
       methods: ['GET'],
       requestBody: 'buffered',
-      fetch: (request: Request) => handleIconGet(request),
+      fetch: (request: Request) => handleIconGet(backendOrThrow, request),
     },
     {
       path: SEARCH_TEST_API,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: (request: Request) => handleSearchTestPost(request),
+      fetch: (request: Request) => handleSearchTestPost(backendOrThrow, request),
     },
     {
       path: MCP_TEST_API,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: (request: Request) => handleMcpTestPost(request),
+      fetch: (request: Request) => handleMcpTestPost(backendOrThrow, request),
     },
   ]
 }
 
-/**
- * Install the settings-page routes on the authenticated /api channel.
- *
- * Process-wide singleton semantics: hot reload can run overlapping
- * generations of this plugin in one process, and the connection registry
- * rejects duplicate paths. The routes install once and are shared; the last
- * generation out uninstalls. Handlers resolve through `currentBackend`, so
- * they always serve the newest generation.
- */
-function installSettingsRoutes(
-  ctx: PluginContext,
-  logger: PluginContext['logger'],
-): void {
+/** Overlapping generations share routes only within the same fetch registry. */
+function installSettingsRoutes(ctx: PluginContext, backend: RouteBackend): ResolveBackend {
+  const logger = ctx.logger
+  let active: ConnectionRoutes | undefined
   try {
-    if (typeof ctx.inject !== 'function') return
-    ctx.inject(['connection'], (cctx: Record<string, unknown>) => {
+    ctx.inject?.(['connection'], (cctx: Record<string, unknown>) => {
       const connection = cctx.connection as { fetch?: { register?: FetchRegister } } | undefined
-      const register = connection?.fetch?.register
-      if (typeof register !== 'function') {
+      const registry = connection?.fetch
+      if (typeof registry?.register !== 'function') {
         logger.warn('dsh-magpie-connect: connection fetch registry unavailable; settings page API disabled')
         return
       }
-      liveRouteSets += 1
-      try {
-        if (routeDisposers === null) {
-          const installed: Array<() => void | Promise<void>> = []
-          try {
-            for (const definition of routeDefinitions(logger)) {
-              try {
-                installed.push(register(definition))
-              } catch (error) {
-                // A live sibling generation already owns this path; share it.
-                // Only ever expected for a whole path we also declare — since
-                // every method of one path shares one entry, losing one here
-                // means the sibling serves it identically.
-                if (error instanceof Error && /already registered/.test(error.message)) {
-                  logger.warn(`dsh-magpie-connect: ${definition.path} already registered by another generation; sharing it`)
-                  continue
-                }
-                throw error
-              }
-            }
-          } catch (error) {
-            for (const dispose of installed.reverse()) {
-              try {
-                const result = dispose()
-                if (result instanceof Promise) result.catch(() => {})
-              } catch {
-                // roll back best-effort
-              }
-            }
-            throw error
-          }
-          routeDisposers = installed
+      const routes: ConnectionRoutes = connectionRoutes.get(registry) ?? { generations: [], disposers: [] }
+      if (!routes.generations.length) {
+        const resolve = () => {
+          const current = routes.generations.at(-1)
+          if (!current) throw new Error('dsh-magpie-connect: settings backend not ready')
+          return current
         }
-      } catch (error) {
-        liveRouteSets -= 1
-        logger.warn(`dsh-magpie-connect: settings API unavailable: ${error instanceof Error ? error.message : String(error)}`)
-        throw error
+        try {
+          for (const definition of routeDefinitions(logger, resolve)) {
+            routes.disposers.push(registry.register(definition))
+          }
+        } catch (error) {
+          for (const dispose of routes.disposers.reverse()) {
+            try {
+              const result = dispose()
+              if (result instanceof Promise) result.catch(() => {})
+            } catch {
+              // Roll back every successfully installed route.
+            }
+          }
+          throw error
+        }
+        connectionRoutes.set(registry, routes)
       }
+      routes.generations.push(backend)
+      active = routes
       return async () => {
-        liveRouteSets -= 1
-        if (liveRouteSets <= 0) {
-          liveRouteSets = 0
-          const owned = routeDisposers
-          routeDisposers = null
-          if (owned) {
-            for (const dispose of owned.reverse()) await dispose()
-          }
-        }
+        const index = routes.generations.indexOf(backend)
+        if (index < 0) return
+        routes.generations.splice(index, 1)
+        if (active === routes) active = undefined
+        if (routes.generations.length) return
+        if (connectionRoutes.get(registry) === routes) connectionRoutes.delete(registry)
+        await Promise.all(routes.disposers.reverse().map(async dispose => dispose()))
       }
     })
   } catch (error) {
     logger.warn(`dsh-magpie-connect: settings API unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
+  // Compositions without a connection still have their own local adapter.
+  return () => active?.generations.at(-1) ?? backend
 }
 
 interface DshSettingsDescriptor {
@@ -1053,7 +1034,8 @@ function installMcpTools(
 }
 
 /** 按 LIFO（最新一代优先）尝试让等待队列中的后续代接管 `ctx.web` 注册权。 */
-function drainSearchWaiters(id: string, finalAttempt: boolean): boolean {
+function drainSearchWaiters(registrations: SearchRegistrations, id: string, finalAttempt: boolean): boolean {
+  const { ownedSearchProviders, pendingSearchRegistrations } = registrations
   if (ownedSearchProviders.has(id)) return true
   const waiters = pendingSearchRegistrations.get(id)
   if (!waiters || waiters.length === 0) return false
@@ -1113,10 +1095,15 @@ function installSearchProvider(
       }
       const web = scoped.web
       const register = web?.registerSearchProvider
-      if (typeof register !== 'function') {
+      if (!web || typeof register !== 'function') {
         logger.warn('dsh-magpie-connect: web search registry unavailable; Magpie search provider disabled')
         return
       }
+      const registrations: SearchRegistrations = searchRegistrations.get(web) ?? {
+        ownedSearchProviders: new Set(), pendingSearchRegistrations: new Map(),
+      }
+      searchRegistrations.set(web, registrations)
+      const { ownedSearchProviders, pendingSearchRegistrations } = registrations
       const provider = new MagpieSearchProvider({
         id: options.id,
         title: options.title,
@@ -1200,11 +1187,11 @@ function installSearchProvider(
           }
         }
         // 先同步尝试接管；若宿主 dispose 为异步微任务释放，则再调度一次微任务复试。
-        if (!drainSearchWaiters(options.id, false)) {
+        if (!drainSearchWaiters(registrations, options.id, false)) {
           const remaining = pendingSearchRegistrations.get(options.id)
           if (remaining && remaining.length > 0) {
             queueMicrotask(() => {
-              drainSearchWaiters(options.id, true)
+              drainSearchWaiters(registrations, options.id, true)
             })
           }
         }
@@ -1251,6 +1238,9 @@ export function apply(
   }
 
   const dataDir = cfg.dataDir
+  if (config.dataDir === undefined && /^~(?:$|[\\/])/.test(process.env.DSH_HOME ?? '') && !existsSync(defaultSettingsPath(dataDir))) {
+    logger.warn('dsh-magpie-connect: DSH_HOME now expands ~ to the OS home. The new settings file is missing; pre-0.5 credentials may be used. Verify the gateway and key before use. Review any former literal ~ directory under the old working directory before manually migrating settings.json. It is never imported automatically.')
+  }
   const statusPath = join(dataDir, 'adapter-status.json')
   const writeStatus = (status: CatalogSnapshot, lastError: string): void => {
     void writeFile(
@@ -1499,7 +1489,7 @@ export function apply(
   // live at selector time, so models appear as refreshes land).
   ctx.llm.registerAdapter([cfg.providerId], adapter)
   logger.info(`dsh-magpie-connect: adapter registered for "${cfg.providerId}" (catalog warms up in background)`)
-  void (async () => {
+  const settingsReady = (async () => {
     // Startup order is load-bearing in both directions:
     //
     // 1. read the document first — until it is applied, the catalog is pointed
@@ -1516,12 +1506,16 @@ export function apply(
     await store.hydrate(persisted, undefined)
     applyPageSettings()
     draftSettingsReady = true
+    return persisted
+  })()
+  void settingsReady.then(async (persisted) => {
     await catalog.start().catch((err) => {
       logger.error(`dsh-magpie-connect: catalog start failed: ${err instanceof Error ? err.message : String(err)}`)
     })
-    await store.hydrate(persisted, catalog.directory())
+    // Keep edits saved while the catalog was warming up.
+    await store.hydrate({ ...persisted, ...store.get() }, catalog.directory())
     applyPageSettings()
-  })().catch((err) => {
+  }).catch((err) => {
     logger.error(`dsh-magpie-connect: startup failed: ${err instanceof Error ? err.message : String(err)}`)
   })
 
@@ -1557,21 +1551,8 @@ export function apply(
     // presentation policy is best-effort
   }
 
-  ctx.effect?.(() => () => {
-    if (currentBackend?.sessionControls === sessionControls) currentBackend = null
-    catalog.stop()
-    controlsStore.release()
-  })
-  ctx.provide?.(MAGPIE_DRAFT_MODEL_CONTROLS, {
-    describe: (input) => backendOrThrow().sessionControls.describeDraft(input),
-    validate: (input) => backendOrThrow().sessionControls.validateDraft(input),
-    initialize: (input) => backendOrThrow().sessionControls.initializeDraft(input),
-  })
-
-  // Newest generation wins: shared route handlers below always resolve through
-  // here, so the settings page talks to the latest store/catalog/adapter even
-  // when an older generation installed the routes.
-  currentBackend = {
+  const backend: RouteBackend = {
+    settingsReady,
     store,
     sessionControls,
     catalog,
@@ -1590,69 +1571,80 @@ export function apply(
     reconcileMcp: () => reconcileMcp(),
   }
 
+  const currentBackend = installSettingsRoutes(ctx, backend)
+  ctx.effect?.(() => () => {
+    catalog.stop()
+    controlsStore.release()
+  })
+  ctx.provide?.(MAGPIE_DRAFT_MODEL_CONTROLS, {
+    describe: (input) => currentBackend().sessionControls.describeDraft(input),
+    validate: (input) => currentBackend().sessionControls.validateDraft(input),
+    initialize: (input) => currentBackend().sessionControls.initializeDraft(input),
+  })
+
   // Register the Magpie MCP hub as DSH tools with client-side on-demand (never
   // dials the gateway until the settings page has saved `mcpEnabled: true`).
   // Newest generation wins: the resolver and enabled-flag read through this
   // generation's store, so a stale generation cannot resurrect an old endpoint.
   installMcpTools(ctx, logger, {
     resolveEndpoint: () => {
-      const backend = currentBackend
-      return backend && backend.providerId === cfg.providerId ? backend.effective() : effective()
+      const backend = currentBackend()
+      return backend.providerId === cfg.providerId ? backend.effective() : effective()
     },
     enabled: () => {
-      const backend = currentBackend
-      const page = backend && backend.providerId === cfg.providerId ? backend.store.get() : store.get()
+      const backend = currentBackend()
+      const page = backend.providerId === cfg.providerId ? backend.store.get() : store.get()
       return page.mcpEnabled === true
     },
     toolCallTimeoutMs: cfg.mcpToolCallTimeoutMs,
     listTimeoutMs: MCP_TEST_TIMEOUT_MS,
     agent: normalizeMcpAgent(cfg.mcpAgent),
     onAvailableChange: (available) => {
-      if (currentBackend === null || currentBackend.providerId === cfg.providerId) mcpAvailable = available
+      if (currentBackend().providerId === cfg.providerId) mcpAvailable = available
     },
     onStateChange: (state) => {
-      if (currentBackend === null || currentBackend.providerId === cfg.providerId) mcpToolState = state
+      if (currentBackend().providerId === cfg.providerId) mcpToolState = state
     },
     setReconcile: (reconcile) => {
-      if (currentBackend === null || currentBackend.providerId === cfg.providerId) reconcileMcp = reconcile
+      if (currentBackend().providerId === cfg.providerId) reconcileMcp = reconcile
     },
   })
 
   if (cfg.sessionSpeedEnabled || cfg.sessionContextWindowEnabled) {
     ctx.on?.('agent/created', (created: SessionControlsCreated) => {
-      if (currentBackend?.sessionControls === sessionControls) sessionControls.onCreated(created)
+      if (currentBackend() === backend) sessionControls.onCreated(created)
     })
   }
   ctx.on?.('agent/pre-step', (event: SessionControlsStep, next: () => unknown) => {
-    if (currentBackend?.sessionControls === sessionControls) sessionControls.observeStep(event.agent, event.modelSelection, event)
+    if (currentBackend() === backend) sessionControls.observeStep(event.agent, event.modelSelection, event)
     return next()
   }, { prepend: true })
   ctx.on?.('agent/request', async (event: SessionControlsRequestStart, next: () => unknown) => {
     const config = await next()
-    if (currentBackend?.sessionControls === sessionControls) sessionControls.prepareMainRequest(event)
+    if (currentBackend() === backend) sessionControls.prepareMainRequest(event)
     return config
   }, { prepend: true })
   ctx.on?.('agent/status', ({ agent, status }: { agent: SessionControlsAgent; status: string }) => {
     if (status === 'idle') sessionControls.observeIdle(agent)
   })
   ctx.on?.('llm/stream', (request: SessionControlsRequest, next: () => AsyncIterable<unknown>) =>
-    currentBackend?.sessionControls === sessionControls ? sessionControls.guardStream(request, next) : next())
+    currentBackend() === backend ? sessionControls.guardStream(request, next) : next())
   ctx.on?.('agent/request-error', (event: SessionControlsRequestError, next: () => unknown) =>
-    (currentBackend?.sessionControls === sessionControls && sessionControls.retryWindow(event)) || next(), { prepend: true })
-  installSettingsRoutes(ctx, logger)
+    (currentBackend() === backend && sessionControls.retryWindow(event)) || next(), { prepend: true })
   installSearchProvider(ctx, logger, {
     id: cfg.providerId,
     title: cfg.displayName,
     resolveSnapshot: () => {
-      if (currentBackend && currentBackend.providerId === cfg.providerId) {
-        const search = currentBackend.effectiveSearch()
+      const current = currentBackend()
+      if (current.providerId === cfg.providerId) {
+        const search = current.effectiveSearch()
         return {
-          endpoint: currentBackend.effective(),
+          endpoint: current.effective(),
           search: {
             mode: search.mode,
             model: search.model,
             maxUses: search.maxUses,
-            timeoutMs: currentBackend.searchTimeoutMs,
+            timeoutMs: current.searchTimeoutMs,
           },
         }
       }

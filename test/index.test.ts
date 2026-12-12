@@ -2,7 +2,7 @@ import './isolate.ts'
 import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os, { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -94,6 +94,42 @@ function stubContext(options: StubContextOptions = {}): PluginContext & {
   const disposers: Array<() => unknown> = []
   /** 已注册的工具名 → 定义，供断言“是否已启动/未启动”与注册了哪些工具。 */
   const registeredTools = new Map<string, unknown>()
+  const connection = {
+    fetch: {
+      register: (route: Route) => {
+        // Mirror the real connection registry: routes are keyed by
+        // PATH and a second registration of the same path throws.
+        if (routes.some((entry) => entry.path === route.path)) {
+          throw new Error(`connection: exact Fetch route ${JSON.stringify(route.path)} is already registered`)
+        }
+        routes.push(route)
+        return () => { routes.splice(routes.indexOf(route), 1) }
+      },
+    },
+  }
+  const web = {
+    registerSearchProvider: (provider: WebSearchProvider) => {
+      if (searchProviders.has(provider.id)) {
+        const err = new Error(`a web provider with id "${provider.id}" is already registered`) as Error & { code?: string }
+        err.code = 'WEB_DUPLICATE_PROVIDER'
+        throw err
+      }
+      searchProviders.set(provider.id, provider)
+      return () => {
+        if (options.asyncWebDispose === true) {
+          queueMicrotask(() => {
+            if (searchProviders.get(provider.id) === provider) {
+              searchProviders.delete(provider.id)
+            }
+          })
+          return
+        }
+        if (searchProviders.get(provider.id) === provider) {
+          searchProviders.delete(provider.id)
+        }
+      }
+    },
+  }
   const ctx: PluginContext & {
     routes: Route[]
     adapters: Array<{ providers: string[] }>
@@ -124,49 +160,11 @@ function stubContext(options: StubContextOptions = {}): PluginContext & {
     effect: (start) => hostEffects.push(start()),
     inject: (deps: string[], fn: (child: Record<string, unknown>) => unknown) => {
       if (deps.includes('connection')) {
-        const dispose = fn({
-          connection: {
-            fetch: {
-              register: (route: Route) => {
-                // Mirror the real connection registry: routes are keyed by
-                // PATH and a second registration of the same path throws.
-                if (routes.some((entry) => entry.path === route.path)) {
-                  throw new Error(`connection: exact Fetch route ${JSON.stringify(route.path)} is already registered`)
-                }
-                routes.push(route)
-                return () => {}
-              },
-            },
-          },
-        })
+        const dispose = fn({ connection })
         if (typeof dispose === 'function') disposers.push(dispose as () => unknown)
       }
       if (deps.includes('web') && options.withWeb === true) {
-        const dispose = fn({
-          web: {
-            registerSearchProvider: (provider: WebSearchProvider) => {
-              if (searchProviders.has(provider.id)) {
-                const err = new Error(`a web provider with id "${provider.id}" is already registered`) as Error & { code?: string }
-                err.code = 'WEB_DUPLICATE_PROVIDER'
-                throw err
-              }
-              searchProviders.set(provider.id, provider)
-              return () => {
-                if (options.asyncWebDispose === true) {
-                  queueMicrotask(() => {
-                    if (searchProviders.get(provider.id) === provider) {
-                      searchProviders.delete(provider.id)
-                    }
-                  })
-                  return
-                }
-                if (searchProviders.get(provider.id) === provider) {
-                  searchProviders.delete(provider.id)
-                }
-              }
-            },
-          },
-        })
+        const dispose = fn({ web })
         if (typeof dispose === 'function') disposers.push(dispose as () => unknown)
       }
       if (deps.includes('settings') && options.withSettings === true) {
@@ -291,6 +289,74 @@ async function settled(tries = 50): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
 }
+
+test('independent connections write only their own settings, including during a reload', async (t) => {
+  const { server, origin } = await withServer(gatewayBody)
+  t.after(() => server.close())
+  const a = stubContext({ withWeb: true })
+  const b = stubContext({ withWeb: true })
+  const dirA = mkdtempSync(join(tmpdir(), 'connection-a-'))
+  const dirB = mkdtempSync(join(tmpdir(), 'connection-b-'))
+  const dirNext = mkdtempSync(join(tmpdir(), 'reload-'))
+  const options = { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600 }
+  await apply(a, { ...options, dataDir: dirA })
+  await apply(b, { ...options, dataDir: dirB })
+  const save = async (routes: Route[], dir: string, visible: boolean) => {
+    const response = await callRoute(routes, SETTINGS_API, 'POST', { showComposerIcon: visible })
+    assert.equal(response.status, 200)
+    assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).showComposerIcon, visible)
+  }
+  // An immediate POST must survive both the initial disk read and catalog warm-up.
+  await save(a.routes, dirA, false)
+  for (let attempt = 0; ; attempt++) {
+    const models = await callRoute(a.routes, MODELS_API, 'GET')
+    if ((models.payload as { value: { models: Array<{ id: string }> } }).value.models.some(row => row.id === 'a')) break
+    assert.ok(attempt < 100, 'catalog did not warm up')
+    await settled(1)
+  }
+  const view = await callRoute(a.routes, SETTINGS_API, 'GET')
+  assert.equal((view.payload as { value: { showComposerIcon: boolean } }).value.showComposerIcon, false)
+  assert.equal(existsSync(join(dirB, 'settings.json')), false)
+  await save(b.routes, dirB, false)
+  const first = a.disposers.splice(0)
+  const routes = [...a.routes]
+  await apply(a, { ...options, dataDir: dirNext })
+  assert.deepEqual(a.routes, routes)
+  await save(a.routes, dirNext, false)
+  for (const dispose of first) await dispose()
+  await save(a.routes, dirNext, true)
+  for (const dispose of a.disposers) await dispose()
+  assert.equal(a.routes.length, 0)
+  await save(b.routes, dirB, true)
+  for (const dispose of b.disposers) await dispose()
+  assert.equal(b.routes.length, 0)
+})
+
+test('tilde Home warns about migration and ignores settings planted under cwd', async (t) => {
+  const { server, origin } = await withServer(gatewayBody)
+  t.after(() => server.close())
+  const previous = process.env.DSH_HOME
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  })
+  process.env.DSH_HOME = '~/custom'
+  const old = join(process.cwd(), '~', 'custom', 'storages', 'magpie-connect')
+  mkdirSync(old, { recursive: true })
+  const planted = JSON.stringify({ showComposerIcon: false })
+  writeFileSync(join(old, 'settings.json'), planted)
+  const ctx = stubContext()
+  const warnings: string[] = []
+  ctx.logger.warn = message => warnings.push(String(message))
+  await apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600 })
+  await settled(5)
+  assert.ok(warnings.some(message => message.includes('pre-0.5 credentials') && message.includes('working directory')))
+  const view = await callRoute(ctx.routes, SETTINGS_API, 'GET')
+  assert.equal((view.payload as { value: { showComposerIcon: boolean } }).value.showComposerIcon, true)
+  assert.equal((await callRoute(ctx.routes, SETTINGS_API, 'POST', { showComposerIcon: true })).status, 200)
+  assert.equal(existsSync(join(os.homedir(), 'custom', 'storages', 'magpie-connect', 'settings.json')), true)
+  assert.equal(readFileSync(join(old, 'settings.json'), 'utf8'), planted)
+})
 
 test('apply registers the adapter and serves settings/models/test routes', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
