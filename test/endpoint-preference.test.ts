@@ -496,6 +496,32 @@ test('assistant history is tagged with the same wire the turn rides', async (t) 
   }
 })
 
+test('offloaded image placeholders survive both gateway preferences without an attachment service', async () => {
+  const gateway = await listenGateway()
+  try {
+    for (const preferred of [RESPONSES, CHAT]) {
+      gateway.wires.length = 0
+      const model = { ...entry('m', [CHAT, RESPONSES], preferred), modalities: { input: ['text', 'image'] } }
+      const adapter = adapterOver(catalogWith({ data: [model] }), gateway.origin)
+      const imageTurn: HarnessMessage = {
+        role: 'user',
+        content: [{
+          type: 'image', offloaded: true,
+          attachment: { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 100, width: 800, height: 600 },
+        }],
+      }
+      await streamOnce(adapter, { messages: [imageTurn, ...wireMessages(['assistant', 'user'])] })
+      assert.equal(gateway.wires.length, 1)
+      assert.equal(gateway.wires[0]?.path, preferred)
+      const body = JSON.stringify(gateway.wires[0]?.body)
+      assert.match(body, /image omitted to fit request image limits/)
+      assert.doesNotMatch(body, /data:image\/|input_image|image_url/)
+    }
+  } finally {
+    await gateway.close()
+  }
+})
+
 test('the outbound model and the history carry one and the same api', async () => {
   // Observed where pi-ai reads it: the `model.api` the provider is called
   // with decides the endpoint, and every assistant history message's `api`
