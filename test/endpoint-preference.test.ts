@@ -510,11 +510,13 @@ test('offloaded image placeholders survive both gateway preferences without an a
           attachment: { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 100, width: 800, height: 600 },
         }],
       }
-      await streamOnce(adapter, { messages: [imageTurn, ...wireMessages(['assistant', 'user'])] })
+      const followUp: HarnessMessage = { role: 'user', content: [{ type: 'text', text: 'question after the omitted image' }] }
+      await streamOnce(adapter, { messages: [imageTurn, ...wireMessages(['assistant']), followUp] })
       assert.equal(gateway.wires.length, 1)
       assert.equal(gateway.wires[0]?.path, preferred)
       const body = JSON.stringify(gateway.wires[0]?.body)
       assert.match(body, /image omitted to fit request image limits/)
+      assert.match(body, /question after the omitted image/)
       assert.doesNotMatch(body, /data:image\/|input_image|image_url/)
     }
   } finally {

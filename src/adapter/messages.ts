@@ -253,8 +253,8 @@ export function projectOffloadedImages(messages: readonly HarnessMessage[]): rea
   for (const [index, message] of messages.entries()) {
     const content = projectOffloadedBlocks(message.content)
     if (content === message.content) continue
-    next ??= messages.slice(0, index)
-    next.push({ ...message, content })
+    next ??= messages.slice()
+    next[index] = { ...message, content }
   }
   return next ?? messages
 }
