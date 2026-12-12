@@ -127,7 +127,7 @@ Magpie 网关把资源库里的 MCP 服务聚合成一个 MCP 服务器。在 **
 只执行一次。若升级时网关不可达、算不出旧列表，则退回「继承网关目录」，不会误删你能用的模型。
 
 > 配置文件位置：从 0.5.0 起写在 `$DSH_HOME/storages/magpie-connect/settings.json`
->（默认 `~/.dsh/storages/magpie-connect/settings.json`）。老版本的
+>（默认 `~/.dsh/storages/magpie-connect/settings.json`）。`DSH_HOME` 支持 `~`、`~/` 和 `~\`，留空时使用默认目录。老版本的
 > `~/.dsh-magpie-connect/settings.json` **不迁移、不删除**，只做只读兼容——升级后不改任何文件；
 > 你第一次在设置页保存（或删除模型触发自动保存）时，新配置才会写入新位置，同时清掉旧文件。
 

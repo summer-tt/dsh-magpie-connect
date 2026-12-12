@@ -138,8 +138,8 @@ test('Cordis draft service seeds the first prepared request and bound Session vi
   }
   let cordisPath: string
   try {
-    const dshAnchor = process.env.DSH_INSTALL_DIR
-      ? join(process.env.DSH_INSTALL_DIR, 'package.json')
+    const dshAnchor = process.env.MAGPIE_TEST_DSH_INSTALL_DIR
+      ? join(process.env.MAGPIE_TEST_DSH_INSTALL_DIR, 'package.json')
       : createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json')
     cordisPath = createRequire(dshAnchor).resolve('@deepseek-ai/cordis')
   } catch {

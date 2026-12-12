@@ -58,7 +58,7 @@
     "build": "node build.mjs",
     "deploy:local": "pnpm run build && rsync -a --delete lib/ ~/.dsh/profiles/web/node_modules/dsh-magpie-connect/lib/ && echo 'Deployed to ~/.dsh/profiles/web/node_modules/dsh-magpie-connect/lib — restart dsh web to load the new host half'",
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"test/*.test.ts\"",
+    "test": "node --import ./test/isolate.ts --test \"test/*.test.ts\"",
     "check": "pnpm run typecheck && pnpm run test && pnpm run build"
   },
   "keywords": [

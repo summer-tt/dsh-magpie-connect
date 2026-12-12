@@ -5,7 +5,7 @@
  * independent of that package (the repo's `node_modules` carries no
  * `@deepseek-ai/*`, so importing it would break offline `typecheck`). The
  * resolution order is the documented one: an explicit path wins, then
- * `$DSH_HOME`, then `~/.dsh`; a blank override is treated as unset so a stray
+ * `$DSH_HOME`, then `~/.dsh`; a blank environment override is treated as unset so a stray
  * empty variable never resolves the home to the current working directory.
  *
  * `legacyDataDir()` is deliberately NOT derived from the resolved home: the
@@ -19,10 +19,10 @@ import { join, resolve } from 'node:path'
 
 /** Resolve the Harness home: explicit override > $DSH_HOME > ~/.dsh. */
 export function resolveDshHome(configured?: string, env: NodeJS.ProcessEnv = process.env): string {
-  if (typeof configured === 'string' && configured.trim() !== '') return resolve(configured)
-  const fromEnv = env.DSH_HOME
-  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return resolve(fromEnv)
-  return join(homedir(), '.dsh')
+  const path = configured ?? (env.DSH_HOME?.trim() ? env.DSH_HOME : join(homedir(), '.dsh'))
+  if (path === '~') return homedir()
+  if (path.startsWith('~/') || path.startsWith('~\\')) return resolve(join(homedir(), path.slice(2)))
+  return resolve(path)
 }
 
 /** Join path segments onto the resolved Harness home. */

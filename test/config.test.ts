@@ -1,6 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { resolveConfig, defaults } from '../src/config.ts'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { legacyDataDir, resolveDshHome } from '../src/homeDir.ts'
+
+test('Home follows Core precedence and expands only current-user tilde prefixes', () => {
+  for (const [path, expected] of [
+    ['~', homedir()], ['~/', homedir()], ['~\\', homedir()],
+    ['~/data', join(homedir(), 'data')], ['~\\data', join(homedir(), 'data')],
+    ['~//data', join(homedir(), 'data')], ['~other/data', resolve('~other/data')],
+    ['relative', resolve('relative')], [' spaces ', resolve(' spaces ')],
+  ] as const) {
+    assert.equal(resolveDshHome(path, { DSH_HOME: 'ignored' }), expected)
+    assert.equal(resolveDshHome(undefined, { DSH_HOME: path }), expected)
+  }
+  assert.equal(resolveDshHome('', { DSH_HOME: 'ignored' }), process.cwd())
+  assert.equal(resolveDshHome(undefined, { DSH_HOME: '  ' }), join(homedir(), '.dsh'))
+  assert.equal(resolveDshHome(undefined, {}), join(homedir(), '.dsh'))
+})
 
 test('resolveConfig fills defaults and keeps overrides', () => {
   const base = resolveConfig()
@@ -63,32 +81,16 @@ test('dataDir defaults under the Harness home storages dir and accepts overrides
   assert.equal(resolveConfig({ dataDir: '/tmp/x' }).dataDir, '/tmp/x')
 })
 
-test('dataDir honours DSH_HOME and legacyDataDir stays homedir-based', async () => {
-  const { resolveConfig: freshResolve } = await import('../src/config.ts')
-  const { legacyDataDir, resolveDshHome } = await import('../src/homeDir.ts')
+test('dataDir honours DSH_HOME and legacyDataDir stays homedir-based', () => {
   const saved = process.env.DSH_HOME
   try {
-    process.env.DSH_HOME = '/tmp/dsh-home-test'
-    // Config reads $DSH_HOME at resolve time.
-    assert.equal(freshResolve().dataDir, '/tmp/dsh-home-test/storages/magpie-connect')
-    assert.equal(resolveDshHome(), '/tmp/dsh-home-test')
-    // A blank override must be treated as unset, never resolving to cwd.
+    process.env.DSH_HOME = '~\\custom'
+    assert.equal(resolveConfig().dataDir, join(homedir(), 'custom', 'storages', 'magpie-connect'))
+    assert.equal(legacyDataDir(), join(homedir(), '.dsh-magpie-connect'))
     process.env.DSH_HOME = '   '
-    assert.match(freshResolve().dataDir, /[\\/]storages[\\/]magpie-connect$/)
-    assert.notEqual(freshResolve().dataDir, '   /storages/magpie-connect')
+    assert.equal(resolveConfig().dataDir, join(homedir(), '.dsh', 'storages', 'magpie-connect'))
   } finally {
     if (saved === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = saved
-  }
-  // The pre-0.5 directory is homedir-based and must ignore DSH_HOME, or an
-  // upgrade would look for the old file in the new root and lose it.
-  const saved2 = process.env.DSH_HOME
-  try {
-    process.env.DSH_HOME = '/tmp/ignored-home'
-    assert.match(legacyDataDir(), /[\\/]\.dsh-magpie-connect$/)
-    assert.equal(legacyDataDir().includes('/tmp/ignored-home'), false)
-  } finally {
-    if (saved2 === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = saved2
   }
 })

@@ -1,4 +1,5 @@
-import test from 'node:test'
+import './isolate.ts'
+import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import { mkdtempSync } from 'node:fs'
@@ -18,6 +19,11 @@ import {
 } from '../src/index.ts'
 import type { WebSearchProvider } from '../src/search.ts'
 import { enabledAfterAdopt } from '../src/client/model-visibility.ts'
+
+const hostEffects: Array<() => void> = []
+afterEach(() => {
+  for (const dispose of hostEffects.splice(0).reverse()) dispose()
+})
 
 const gatewayBody = {
   data: [
@@ -115,6 +121,7 @@ function stubContext(options: StubContextOptions = {}): PluginContext & {
       },
     },
     get: () => undefined,
+    effect: (start) => hostEffects.push(start()),
     inject: (deps: string[], fn: (child: Record<string, unknown>) => unknown) => {
       if (deps.includes('connection')) {
         const dispose = fn({
@@ -207,7 +214,6 @@ function stubContext(options: StubContextOptions = {}): PluginContext & {
       }
       return () => {}
     },
-    effect: (fn: () => () => void) => fn(),
   }
   return ctx
 }
