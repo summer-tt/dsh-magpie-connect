@@ -23,7 +23,7 @@
 
 带窗口和速度后缀的 Group 路由从其名称所示的档位开始，例如 `group/gpt-6.2-sol-500k-ultrafast` 初始为 Ultrafast 和 500K。只带窗口后缀的 Group 路由初始显示 Standard。
 
-新会话沿用同一 provider 和完整模型 ID 最近一次手动选择，现有会话恢复自己的设置。同一 provider 和模型的子 Agent（含 `subagent_fork`）在创建时复制一次父 Agent 的设置，之后可独立运行。Group 仍由网关按该组的配置路由，实际服务速度也受组成员配置和上游能力影响。
+支持草稿设置的 T3 Model Picker 可以在新会话发出第一条消息前调整速度、推理等级和上下文窗口，首轮请求会采用已选设置。未在草稿中调整的速度和窗口沿用同一 provider 和完整模型 ID 最近一次手动选择，现有会话恢复自己的设置。同一 provider 和模型的子 Agent（含 `subagent_fork`）在创建时复制一次父 Agent 的设置，之后可独立运行。Group 仍由网关按该组的配置路由，实际服务速度也受组成员配置和上游能力影响。
 
 在插件的 Cordis `config` 中可以独立关闭两项功能。例如以下配置仅关闭速度控制：
 
@@ -59,9 +59,11 @@ sessionControlRoutes:
 dsh plugin --profile web add git+https://github.com/summer-tt/dsh-magpie-connect.git
 ```
 
-安装后重启 `dsh web`。
+这条命令安装带 T3 会话设置的 fork，默认使用 `main` 分支。Host 和客户端构建产物随源码提交。要固定版本，可在 URL 末尾加 `#` 和完整 commit SHA。
 
-该 Git URL 默认使用 `session-controls` 分支，Host 和客户端构建产物随源码提交。要固定版本，可在 URL 末尾加 `#` 和完整 commit SHA。
+如果使用上游 npm 发行版，可运行 `dsh plugin --profile web add dsh-magpie-connect`。
+
+安装后重启 `dsh web`。更新时使用对应来源的安装命令。
 
 全新 profile 使用 pnpm 12 时，如果提示 `ERR_PNPM_IGNORED_BUILDS` 并列出 `@google/genai` 和 `protobufjs`，可在该 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 中把这两项设为 `false` 后重新安装，明确跳过这两个间接依赖的构建脚本。已有配置按 profile 原有策略处理。
 
@@ -97,7 +99,7 @@ dsh plugin --profile web add git+https://github.com/summer-tt/dsh-magpie-connect
 Magpie 网关把资源库里的 MCP 服务聚合成一个 MCP 服务器。在 **设置 → Magpie 网关 → MCP 服务** 中勾选 **在 DSH 中启用 Magpie MCP Hub** 并保存，插件就会通过 DSH 的 `ctx.tools` 把这些工具接进来。
 
 - **默认不启动**：不勾选就不会发起 MCP 连接；勾选并保存后建立连接，取消勾选即时注销。
-- **按需加载**：优先请求 agent 地址 `/mcp/magpie/hub/dsh`，Magpie 新版（v0.1.4808 起）直接返回按需工具集（`find_tools` / `call_tool` / `run_code`）；旧版或该地址为空时回退到 `/mcp/magpie/hub`，工具超过 10 个时由插件按需加载。可用 `mcpAgent: all` 强制走全应用地址。
+- **按需加载**：本地和远程网关都优先请求 `/mcp/magpie/hub/dsh`。从 Magpie v0.1.4808 起，工具超过 10 个时由网关按需提供。旧版或 agent 未返回工具时，插件回退到 `/mcp/magpie/hub`，并在工具超过 10 个时按需加载。可用 `mcpAgent: all` 直接使用全应用地址。
 - **复用凭据**：使用上方已保存的地址与 Key，改动后自动重刷工具集，无需重启。
 - **测试 MCP**：点「测试 MCP」探测与正式注册相同的地址，不保存也不注册工具。
 
@@ -191,7 +193,7 @@ Magpie 网关把资源库里的 MCP 服务聚合成一个 MCP 服务器。在 **
 | `searchMaxUses` | `5` | `'model'` 搜索模式下单次请求最大 `web_search` 使用次数（1–20）。 |
 | `searchTimeoutMs` | `120000` | 单次网页搜索请求的总超时（毫秒）。 |
 | `mcpToolCallTimeoutMs` | `120000` | 接入 DSH 的 Magpie MCP Hub 的单次工具调用超时（毫秒）。 |
-| `mcpAgent` | `''` | Hub URL 里的 agent 段。**本地网关**下默认用 `dsh`（Magpie 内置的 DSH agent，资源库显示为 DeepSeek Harness），从而由 Magpie 自己按需加载；填其它 id 可改用别的 agent。**远程网关**下忽略此项，固定走全应用地址。 |
+| `mcpAgent` | `''` | 本地和远程网关都默认使用 `dsh`（Magpie 资源库中的 DeepSeek Harness）。可填其他 agent ID，或设为 `all` 使用全应用地址。旧版网关或 agent 工具列表为空时，自动使用全应用地址。 |
 
 优先级：设置页 > `cordis.patch.yml` > 默认值。设置页只覆盖你保存过的字段。
 
