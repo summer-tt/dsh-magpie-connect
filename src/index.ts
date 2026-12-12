@@ -263,12 +263,32 @@ function toRow(id: string, entry: MagpieModelEntry | undefined): CandidateRow {
 }
 
 type RouteBackend = SettingsBackend & { settingsReady: ReturnType<SettingsStore['read']> }
+interface RouteGeneration {
+  backend: RouteBackend
+  install(): Array<() => void | Promise<void>>
+}
 interface ConnectionRoutes {
-  generations: RouteBackend[]
+  generations: RouteGeneration[]
+  owner?: RouteGeneration
   disposers: Array<() => void | Promise<void>>
 }
 
-let connectionRoutes = new WeakMap<object, ConnectionRoutes>()
+// Cordis traces services with a different proxy per caller. Store the state on
+// the service itself, not on a proxy identity or a transient fetch accessor.
+function serviceState<T extends object>(service: object, key: string, create: () => T) {
+  let state = Object.getOwnPropertyDescriptor(service, key)?.value as T | undefined
+  if (!state) {
+    state = create()
+    Object.defineProperty(service, key, { value: state, configurable: true })
+  }
+  return {
+    state,
+    release() {
+      if (Object.getOwnPropertyDescriptor(service, key)?.value === state) Reflect.deleteProperty(service, key)
+    },
+  }
+}
+
 type ResolveBackend = () => RouteBackend
 
 /** 重叠热重载期间等待接管 `ctx.web` 注册权的同 id 后续代条目。 */
@@ -282,19 +302,6 @@ interface SearchRegistrations {
   ownedSearchProviders: Set<string>
   pendingSearchRegistrations: Map<string, PendingSearchWaiter[]>
 }
-let searchRegistrations = new WeakMap<object, SearchRegistrations>()
-
-/** @internal 测试辅助钩子：重置搜索提供方占位记录与等待接管队列。 */
-export function __resetSearchProviders(): void {
-  searchRegistrations = new WeakMap()
-}
-
-/** @internal Test hook: forget installed routes so the next apply reinstalls. */
-export function __resetSettingsRoutes(): void {
-  connectionRoutes = new WeakMap()
-  searchRegistrations = new WeakMap()
-}
-
 function jsonResponse(status: number, payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -808,51 +815,79 @@ function installSettingsRoutes(ctx: PluginContext, backend: RouteBackend): Resol
     ctx.inject?.(['connection'], (cctx: Record<string, unknown>) => {
       const connection = cctx.connection as { fetch?: { register?: FetchRegister } } | undefined
       const registry = connection?.fetch
-      if (typeof registry?.register !== 'function') {
+      const register = registry?.register
+      if (!connection || !registry || typeof register !== 'function') {
         logger.warn('dsh-magpie-connect: connection fetch registry unavailable; settings page API disabled')
         return
       }
-      const routes: ConnectionRoutes = connectionRoutes.get(registry) ?? { generations: [], disposers: [] }
-      if (!routes.generations.length) {
-        const resolve = () => {
-          const current = routes.generations.at(-1)
-          if (!current) throw new Error('dsh-magpie-connect: settings backend not ready')
-          return current
-        }
-        try {
-          for (const definition of routeDefinitions(logger, resolve)) {
-            routes.disposers.push(registry.register(definition))
-          }
-        } catch (error) {
-          for (const dispose of routes.disposers.reverse()) {
-            try {
-              const result = dispose()
-              if (result instanceof Promise) result.catch(() => {})
-            } catch {
-              // Roll back every successfully installed route.
+      const { state: routes, release } = serviceState<ConnectionRoutes>(connection,
+        'dsh-magpie-connect.routes.v1', () => ({ generations: [], disposers: [] }))
+      const resolve = () => {
+        const current = routes.generations.at(-1)
+        if (!current) throw new Error('dsh-magpie-connect: settings backend not ready')
+        return current.backend
+      }
+      const generation: RouteGeneration = {
+        backend,
+        install() {
+          const installed: ConnectionRoutes['disposers'] = []
+          try {
+            for (const definition of routeDefinitions(logger, resolve)) {
+              installed.push(register.call(registry, definition))
             }
+            return installed
+          } catch (error) {
+            for (const dispose of installed.reverse()) {
+              try {
+                const result = dispose()
+                if (result instanceof Promise) result.catch(() => {})
+              } catch {
+                // Continue rolling back the remaining paths.
+              }
+            }
+            throw error
           }
+        },
+      }
+      if (!routes.owner) {
+        try {
+          routes.disposers = generation.install()
+          routes.owner = generation
+        } catch (error) {
+          if (!routes.generations.length) release()
           throw error
         }
-        connectionRoutes.set(registry, routes)
       }
-      routes.generations.push(backend)
+      routes.generations.push(generation)
       active = routes
       return async () => {
-        const index = routes.generations.indexOf(backend)
+        const index = routes.generations.indexOf(generation)
         if (index < 0) return
         routes.generations.splice(index, 1)
         if (active === routes) active = undefined
-        if (routes.generations.length) return
-        if (connectionRoutes.get(registry) === routes) connectionRoutes.delete(registry)
-        await Promise.all(routes.disposers.reverse().map(async dispose => dispose()))
+        if (routes.owner !== generation) return
+        // Fetch registrations belong to the registering fiber. Re-register on
+        // the newest surviving fiber after the old owner's effects are gone.
+        try {
+          await Promise.all(routes.disposers.reverse().map(async dispose => dispose()))
+        } finally {
+          routes.owner = undefined
+          routes.disposers = []
+          const next = routes.generations.at(-1)
+          if (next) {
+            routes.disposers = next.install()
+            routes.owner = next
+          } else {
+            release()
+          }
+        }
       }
     })
   } catch (error) {
     logger.warn(`dsh-magpie-connect: settings API unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
   // Compositions without a connection still have their own local adapter.
-  return () => active?.generations.at(-1) ?? backend
+  return () => active?.generations.at(-1)?.backend ?? backend
 }
 
 interface DshSettingsDescriptor {
@@ -1099,11 +1134,12 @@ function installSearchProvider(
         logger.warn('dsh-magpie-connect: web search registry unavailable; Magpie search provider disabled')
         return
       }
-      const registrations: SearchRegistrations = searchRegistrations.get(web) ?? {
-        ownedSearchProviders: new Set(), pendingSearchRegistrations: new Map(),
-      }
-      searchRegistrations.set(web, registrations)
+      const { state: registrations, release } = serviceState<SearchRegistrations>(web,
+        'dsh-magpie-connect.search.v1', () => ({ ownedSearchProviders: new Set(), pendingSearchRegistrations: new Map() }))
       const { ownedSearchProviders, pendingSearchRegistrations } = registrations
+      const releaseIfEmpty = () => {
+        if (!ownedSearchProviders.size && !pendingSearchRegistrations.size) release()
+      }
       const provider = new MagpieSearchProvider({
         id: options.id,
         title: options.title,
@@ -1138,6 +1174,7 @@ function installSearchProvider(
       try {
         registeredNow = tryRegister()
       } catch {
+        releaseIfEmpty()
         return
       }
 
@@ -1154,6 +1191,7 @@ function installSearchProvider(
             `dsh-magpie-connect: web search provider "${options.id}" is already registered by another plugin; Magpie web search disabled`,
           )
           options.onRegisteredChange(false)
+          releaseIfEmpty()
           return
         }
         logger.warn(`dsh-magpie-connect: web search provider "${options.id}" already registered by an earlier generation; waiting to take over`)
@@ -1174,7 +1212,7 @@ function installSearchProvider(
           if (idx >= 0) queue.splice(idx, 1)
           if (queue.length === 0) pendingSearchRegistrations.delete(options.id)
         }
-        if (!ownsRegistration) return
+        if (!ownsRegistration) return releaseIfEmpty()
         ownsRegistration = false
         ownedSearchProviders.delete(options.id)
         const dispose = ownedDispose
@@ -1192,9 +1230,11 @@ function installSearchProvider(
           if (remaining && remaining.length > 0) {
             queueMicrotask(() => {
               drainSearchWaiters(registrations, options.id, true)
+              releaseIfEmpty()
             })
           }
         }
+        releaseIfEmpty()
       }
 
       if (typeof scoped.effect === 'function') {

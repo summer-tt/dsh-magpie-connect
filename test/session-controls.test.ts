@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises'
 import test, { type TestContext } from 'node:test'
 import { Config, resolveConfig, type DshMagpieConnectConfig } from '../src/config.ts'
 import { ModelCatalog } from '../src/adapter/catalog.ts'
-import { __resetSettingsRoutes, apply, SESSION_CONTROLS_API, type PluginContext } from '../src/index.ts'
+import { apply, SESSION_CONTROLS_API, type PluginContext } from '../src/index.ts'
 import type { MagpieAdapter } from '../src/adapter/magpie-adapter.ts'
 import {
   SessionControls,
@@ -744,7 +744,6 @@ test('subagent sessions retain speed and window writes but reject effort before 
 
 test('apply registers GET/POST on connection.fetch and shares lifecycle data with the adapter', async (t) => {
   const path = statePath(t)
-  __resetSettingsRoutes()
   const routes = new Map<string, { methods: string[]; fetch: (request: Request) => Promise<Response> }>()
   const handlers = new Map<string, (...args: never[]) => unknown>()
   const disposers: Array<() => void> = []

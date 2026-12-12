@@ -13,7 +13,6 @@ import {
   SEARCH_TEST_API,
   SETTINGS_API,
   TEST_API,
-  __resetSettingsRoutes,
   type CandidateRow,
   type PluginContext,
 } from '../src/index.ts'
@@ -95,16 +94,17 @@ function stubContext(options: StubContextOptions = {}): PluginContext & {
   /** 已注册的工具名 → 定义，供断言“是否已启动/未启动”与注册了哪些工具。 */
   const registeredTools = new Map<string, unknown>()
   const connection = {
-    fetch: {
-      register: (route: Route) => {
-        // Mirror the real connection registry: routes are keyed by
-        // PATH and a second registration of the same path throws.
-        if (routes.some((entry) => entry.path === route.path)) {
-          throw new Error(`connection: exact Fetch route ${JSON.stringify(route.path)} is already registered`)
-        }
-        routes.push(route)
-        return () => { routes.splice(routes.indexOf(route), 1) }
-      },
+    get fetch() {
+      // Each Cordis caller gets a fresh registry bound to its own fiber.
+      return {
+        register: (route: Route) => {
+          if (routes.some((entry) => entry.path === route.path)) {
+            throw new Error(`connection: exact Fetch route ${JSON.stringify(route.path)} is already registered`)
+          }
+          routes.push(route)
+          return () => { routes.splice(routes.indexOf(route), 1) }
+        },
+      }
     },
   }
   const web = {
@@ -160,11 +160,11 @@ function stubContext(options: StubContextOptions = {}): PluginContext & {
     effect: (start) => hostEffects.push(start()),
     inject: (deps: string[], fn: (child: Record<string, unknown>) => unknown) => {
       if (deps.includes('connection')) {
-        const dispose = fn({ connection })
+        const dispose = fn({ connection: new Proxy(connection, {}) })
         if (typeof dispose === 'function') disposers.push(dispose as () => unknown)
       }
       if (deps.includes('web') && options.withWeb === true) {
-        const dispose = fn({ web })
+        const dispose = fn({ web: new Proxy(web, {}) })
         if (typeof dispose === 'function') disposers.push(dispose as () => unknown)
       }
       if (deps.includes('settings') && options.withSettings === true) {
@@ -320,10 +320,17 @@ test('independent connections write only their own settings, including during a 
   await save(b.routes, dirB, false)
   const first = a.disposers.splice(0)
   const routes = [...a.routes]
-  await apply(a, { ...options, dataDir: dirNext })
+  const reloaded = await import(new URL('../src/index.ts?reload', import.meta.url).href) as typeof import('../src/index.ts')
+  assert.notEqual(reloaded.apply, apply)
+  const provider = a.searchProviders.get('dsh-magpie-connect')
+  assert.ok(provider)
+  await reloaded.apply(a, { ...options, dataDir: dirNext })
   assert.deepEqual(a.routes, routes)
   await save(a.routes, dirNext, false)
   for (const dispose of first) await dispose()
+  assert.notEqual(a.routes[0], routes[0])
+  assert.ok(a.searchProviders.has('dsh-magpie-connect'))
+  assert.notEqual(a.searchProviders.get('dsh-magpie-connect'), provider)
   await save(a.routes, dirNext, true)
   for (const dispose of a.disposers) await dispose()
   assert.equal(a.routes.length, 0)
@@ -362,7 +369,6 @@ test('apply registers the adapter and serves settings/models/test routes', async
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
   const dir = mkdtempSync(join(tmpdir(), 'magpie-apply-'))
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: dir })
   assert.deepEqual(ctx.adapters, [{ providers: ['dsh-magpie-connect'] }])
@@ -409,7 +415,6 @@ test('POST settings persists the allowlist, narrows the picker, and validates', 
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
   const dir = mkdtempSync(join(tmpdir(), 'magpie-apply-'))
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: dir })
   await settled()
@@ -452,7 +457,6 @@ test('POST settings persists the allowlist, narrows the picker, and validates', 
 test('Web Key is redacted, validated, and a blank field keeps the saved one', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -475,7 +479,6 @@ test('Web Key is redacted, validated, and a blank field keeps the saved one', as
 test('an autosave that sends only enabledModels leaves credentials untouched', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -519,7 +522,6 @@ test('test endpoint reports gateway failures instead of throwing', async (t) => 
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
   const dir = mkdtempSync(join(tmpdir(), 'magpie-apply-'))
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: dir })
   await settled()
@@ -534,7 +536,6 @@ test('missing apiKey gates the picker, saves, and the test probe', async (t) => 
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
   const dir = mkdtempSync(join(tmpdir(), 'magpie-apply-'))
-  __resetSettingsRoutes()
   const ctx = stubContext()
   // URL set but no key anywhere: treated as unconfigured.
   apply(ctx, { baseUrl: origin, refreshSeconds: 3600, dataDir: dir })
@@ -569,7 +570,6 @@ test('missing apiKey gates the picker, saves, and the test probe', async (t) => 
 test('narrowing the allowlist emits llm/adapters-updated so the picker re-reads', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -596,7 +596,6 @@ test('switching the gateway origin empties the stale directory and announces it'
     server.close()
     other.server.close()
   })
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -616,7 +615,6 @@ test('switching the gateway origin empties the stale directory and announces it'
 test('discover returns full candidate rows for the fetch dialog', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -656,7 +654,6 @@ test('both model lists are sorted by displayName and fall back to id on a missin
   }
   const { server, origin } = await withServer(body)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -680,7 +677,6 @@ test('discover asks the endpoint the form shows, not the saved one', async (t) =
     saved.server.close()
     typed.server.close()
   })
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: saved.origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -695,7 +691,6 @@ test('discover asks the endpoint the form shows, not the saved one', async (t) =
 test('discover reports gateway failures and a missing key instead of throwing', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -713,7 +708,6 @@ test('discover reports gateway failures and a missing key instead of throwing', 
 test('the allowlist keeps an id the gateway no longer serves, harmlessly', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -735,7 +729,6 @@ test('the allowlist keeps an id the gateway no longer serves, harmlessly', async
 test('the models list flags each row with its allowlist state and source', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -756,7 +749,6 @@ test('the allowlist survives a gateway that drops and later re-lists a model', a
   const zcode = ['zcode/GLM-5.3-Flash', 'zcode/DeepSeek-V3', 'zcode/GLM-4.6']
   const { server, origin, serve } = await withMutableServer([...zcode, 'qoder/qfmodel'])
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -794,7 +786,6 @@ test('fetching available models drops models the gateway no longer lists', async
   // a key-guarded gateway used to fail silently and keep b/c forever).
   const { server, origin, serve } = await withMutableServer(['zcode/a', 'zcode/b', 'zcode/c', 'qoder/qfmodel'])
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -820,7 +811,6 @@ test('a failed fetch leaves the local directory intact', async (t) => {
   // directory would blank the picker.
   const { server, origin } = await withMutableServer(['zcode/a', 'zcode/b'])
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -840,7 +830,6 @@ test('adopting a model the dialog just fetched makes it appear in the list', asy
   const gateway = { data: [...gatewayBody.data, { id: 'amd/GLM-5.3-Flash', display_name: 'GLM', native_endpoints: ['/v1/chat/completions'], reasoning: false }] }
   const { server, origin } = await withKeyedServer(gateway, 'test-key')
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -863,7 +852,6 @@ test('adopting a model the dialog just fetched makes it appear in the list', asy
 test('a key-only save re-reads the directory before the page reloads its rows', async (t) => {
   const { server, origin } = await withKeyedServer(gatewayBody, 'rotated')
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext()
   // Starts on the wrong key: the refresh 401s, so the picker serves the
   // compile-time static snapshot rather than this gateway's live directory.
@@ -896,7 +884,6 @@ test('an unreachable gateway still lets a save answer (the refresh wait is bound
   const address = blackhole.address()
   const hanging = `http://127.0.0.1:${typeof address === 'object' && address !== null ? address.port : 0}`
 
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: 'http://127.0.0.1:1', apiKey: 'stale', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-apply-')) })
   await settled()
@@ -915,7 +902,6 @@ test('startup warms the directory with the saved endpoint, not the defaults', as
   // rows instead of the eight the user had saved.
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const dir = mkdtempSync(join(tmpdir(), 'magpie-boot-'))
   const { writeFileSync } = await import('node:fs')
   writeFileSync(
@@ -948,7 +934,6 @@ test('settings responses redact the credential, and a blank key reuses the saved
   const address = server.address()
   assert.ok(address && typeof address === 'object')
   const origin = `http://127.0.0.1:${address.port}/v1`
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'patch-private-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-redact-')) })
   await settled()
@@ -1024,7 +1009,6 @@ test('注册 ctx.web 搜索提供方，并支持通过设置页一键切换与�
   assert.ok(address && typeof address === 'object')
   const origin = `http://127.0.0.1:${address.port}/v1`
 
-  __resetSettingsRoutes()
   const ctx = stubContext({ withWeb: true, withSettings: true, initialSearchProvider: 'deepseek-search-api' })
   apply(ctx, { baseUrl: origin, apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-web-search-')) })
   await settled()
@@ -1089,7 +1073,6 @@ test('注册 ctx.web 搜索提供方，并支持通过设置页一键切换与�
 test('未配置 API Key 时拒绝开启 Magpie 搜索；多代热重载共享并安全释放搜索提供方', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext({ withWeb: true, withSettings: true })
   const dir = mkdtempSync(join(tmpdir(), 'magpie-search-reload-'))
 
@@ -1124,7 +1107,6 @@ test('未配置 API Key 时拒绝开启 Magpie 搜索；多代热重载共享并
 test('外部插件占用同 id 时不误报 searchRegistered，且卸载不误删外部提供方', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const externalProvider: WebSearchProvider = {
     id: 'dsh-magpie-connect',
     title: 'External Search',
@@ -1155,7 +1137,6 @@ test('外部插件占用同 id 时不误报 searchRegistered，且卸载不误�
 test('registerSearchProvider 的 disposer 异步微任务释放时，热重载后续代仍可正常接管', async (t) => {
   const { server, origin } = await withServer(gatewayBody)
   t.after(() => server.close())
-  __resetSettingsRoutes()
   const ctx = stubContext({ withWeb: true, withSettings: true, asyncWebDispose: true })
   const dir = mkdtempSync(join(tmpdir(), 'magpie-async-takeover-'))
 
@@ -1191,7 +1172,6 @@ test('同时提交搜索配置与开关时保证原子性：mutate 失败不写 
   t.after(() => server.close())
 
   // 场景 A：ctx.settings.mutate 抛错时，settings.json 不应被提前写入
-  __resetSettingsRoutes()
   let shouldFailMutate = true
   const dirA = mkdtempSync(join(tmpdir(), 'magpie-atomic-mutate-'))
   const ctxA = stubContext({
@@ -1228,7 +1208,6 @@ test('同时提交搜索配置与开关时保证原子性：mutate 失败不写 
   assert.equal(ctxA.webConfig.searchProvider, 'dsh-magpie-connect')
 
   // 场景 B：settings.json 损坏导致 store.save 拒绝部分写入时，已切换的 web.searchProvider 应回滚回原值
-  __resetSettingsRoutes()
   const dirB = mkdtempSync(join(tmpdir(), 'magpie-atomic-rollback-'))
   writeFileSync(join(dirB, 'settings.json'), '{broken json')
   const ctxB = stubContext({
@@ -1287,7 +1266,6 @@ test('MCP tools stay off until enabled; small hubs register direct, large hubs g
   assert.ok(smallAddr && typeof smallAddr === 'object')
   const smallOrigin = `http://127.0.0.1:${smallAddr.port}/v1`
 
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: smallOrigin, apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-')) })
   await settled()
@@ -1328,7 +1306,6 @@ test('MCP tools stay off until enabled; small hubs register direct, large hubs g
   assert.ok(bigAddr && typeof bigAddr === 'object')
   const bigOrigin = `http://127.0.0.1:${bigAddr.port}/v1`
 
-  __resetSettingsRoutes()
   const ctx2 = stubContext()
   apply(ctx2, { baseUrl: bigOrigin, apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-big-')) })
   await settled()
@@ -1347,7 +1324,6 @@ test('enabling the MCP tools is refused without ctx.tools or a configured endpoi
   t.after(() => server.close())
 
   // No ctx.tools: refuse, and nothing registers.
-  __resetSettingsRoutes()
   const noTools = stubContext({ withTools: false })
   apply(noTools, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-none-')) })
   await settled()
@@ -1357,7 +1333,6 @@ test('enabling the MCP tools is refused without ctx.tools or a configured endpoi
   assert.equal(noTools.registeredTools.size, 0)
 
   // Has ctx.tools but endpoint unconfigured (no key): refuse too.
-  __resetSettingsRoutes()
   const unconfigured = stubContext()
   apply(unconfigured, { baseUrl: origin, apiKey: '', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-nocfg-')) })
   await settled()
@@ -1408,7 +1383,6 @@ test('the MCP test route probes the hub over HTTP without registering anything',
   assert.ok(address && typeof address === 'object')
   const origin = `http://127.0.0.1:${address.port}/v1`
 
-  __resetSettingsRoutes()
   const ctx = stubContext()
   apply(ctx, { baseUrl: origin, apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-probe-')) })
   await settled()
@@ -1468,7 +1442,6 @@ test('the agent address is used everywhere and passed through; an older Magpie t
   const rnAddr = remoteNew.server.address()
   assert.ok(rnAddr && typeof rnAddr === 'object')
 
-  __resetSettingsRoutes()
   const ctxNew = stubContext()
   apply(ctxNew, { baseUrl: lanOrigin(rnAddr.port), apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-new-')) })
   await settled()
@@ -1490,7 +1463,6 @@ test('the agent address is used everywhere and passed through; an older Magpie t
   const roAddr = remoteOld.server.address()
   assert.ok(roAddr && typeof roAddr === 'object')
 
-  __resetSettingsRoutes()
   const ctxOld = stubContext()
   apply(ctxOld, { baseUrl: lanOrigin(roAddr.port), apiKey: 'gw-secret', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-mcp-old-')) })
   await settled()

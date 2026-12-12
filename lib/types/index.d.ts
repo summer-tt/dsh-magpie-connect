@@ -149,10 +149,6 @@ interface ModelRow {
 }
 /** One discovered candidate: a {@link ModelRow} without this plugin's own allowlist flag. */
 export type CandidateRow = Omit<ModelRow, 'enabled'>;
-/** @internal 测试辅助钩子：重置搜索提供方占位记录与等待接管队列。 */
-export declare function __resetSearchProviders(): void;
-/** @internal Test hook: forget installed routes so the next apply reinstalls. */
-export declare function __resetSettingsRoutes(): void;
 export declare function apply(ctx: PluginContext, config?: DshMagpieConnectConfig): Promise<void> & {
     ready: Promise<{
         version: string;
