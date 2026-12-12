@@ -262,7 +262,7 @@ function toRow(id: string, entry: MagpieModelEntry | undefined): CandidateRow {
   }
 }
 
-type RouteBackend = SettingsBackend & { settingsReady: ReturnType<SettingsStore['read']> }
+type RouteBackend = SettingsBackend & { settingsReady: Promise<void> }
 interface RouteGeneration {
   backend: RouteBackend
   install(): Array<() => void | Promise<void>>
@@ -1542,18 +1542,16 @@ export function apply(
     //
     // Doing 3 before 2 was a regression: the warm-up hit the default endpoint,
     // failed, and the settings page fell back to the built-in snapshot.
-    const persisted = await store.read()
-    await store.hydrate(persisted, undefined)
+    store.replace(await store.read())
     applyPageSettings()
     draftSettingsReady = true
-    return persisted
   })()
-  void settingsReady.then(async (persisted) => {
+  void settingsReady.then(async () => {
     await catalog.start().catch((err) => {
       logger.error(`dsh-magpie-connect: catalog start failed: ${err instanceof Error ? err.message : String(err)}`)
     })
-    // Keep edits saved while the catalog was warming up.
-    await store.hydrate({ ...persisted, ...store.get() }, catalog.directory())
+    const directory = catalog.directory()
+    await store.finishMigration(directory.length ? directory : undefined)
     applyPageSettings()
   }).catch((err) => {
     logger.error(`dsh-magpie-connect: startup failed: ${err instanceof Error ? err.message : String(err)}`)

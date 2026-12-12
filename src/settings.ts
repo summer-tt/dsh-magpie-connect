@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmod, readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 /**
  * Page-owned runtime settings, persisted to a local JSON file.
@@ -329,17 +330,11 @@ export class SettingsStore {
    * setting touches no file at all.
    */
   #legacyPath?: string
-  /** True while the live state came from {@link #legacyPath}, not {@link #path}. */
-  #legacySource = false
-  /**
-   * Set when the settings file exists but could not be read/parsed at startup.
-   * Blocks a partial save (e.g. the model-list autosave that posts only
-   * `enabledModels`) from writing the empty in-memory state over a file whose
-   * credentials we simply failed to load — that is how a key silently vanished.
-   */
-  #loadFailed = false
+  // null while warming up: preserve a blacklist on unrelated partial saves.
+  #directory: readonly string[] | undefined | null = null
+  #pendingMigration?: { raw: unknown; legacy: boolean }
   #settings: MagpiePageSettings = {}
-  /** Serializes writes: one persist in flight, so two generations cannot interleave. */
+  /** Preserve call order within this store. Other writers synchronize on disk. */
   #writeChain: Promise<void> = Promise.resolve()
   #listeners = new Set<() => void>()
   /**
@@ -403,113 +398,54 @@ export class SettingsStore {
    * Locate the document to use: new location first, then the pre-0.5 file.
    *
    * A file that exists but is unreadable is returned as-is (`exists: true`,
-   * `raw: undefined`) so callers can flag it instead of mistaking it for
+   * `raw: undefined`) so writers can guard against mistaking it for
    * "no configuration". A present-but-corrupt NEW file is authoritative and
    * does not fall back to the legacy one — that could resurrect stale
    * credentials over a deliberately replaced file.
    */
-  async #resolveRaw(): Promise<{ exists: boolean; raw?: unknown; error?: unknown }> {
-    const fromNew = await this.#readFile(this.#path)
-    if (fromNew.raw !== undefined) return fromNew
-    if (fromNew.exists) return fromNew
-    const fromOld = await this.#readFile(this.#legacyPath)
-    if (fromOld.raw !== undefined) {
-      this.#legacySource = true
-      return fromOld
-    }
-    return fromOld
+  async #resolveRaw() {
+    const current = await this.#readFile(this.#path)
+    if (current.exists || !this.#legacyPath) return { ...current, legacy: false }
+    const old = await this.#readFile(this.#legacyPath)
+    return { ...old, legacy: old.raw !== undefined }
   }
 
-  /**
-   * Read and normalize the persisted document without touching memory or disk.
-   *
-   * New location first; when it is absent, fall back **read-only** to the
-   * pre-0.5 file so an upgrade shows the user's saved endpoint immediately.
-   *
-   * A file that is *present but unreadable* is NOT treated as "no
-   * configuration": it sets {@link #loadFailed} (blocking a later partial save
-   * from overwriting it with the blank state) and still returns `{}` so callers
-   * have something to render.
-   */
+  /** Apply credentials before the catalog starts. Never convert a blacklist here. */
   async read(): Promise<MagpiePageSettings> {
-    const resolved = await this.#resolveRaw()
-    if (resolved.raw !== undefined) {
-      try {
-        return normalizePageSettings(resolved.raw)
-      } catch {
-        this.#loadFailed = true
-        return {}
+    const { raw, legacy } = await this.#resolveRaw()
+    this.#pendingMigration = undefined
+    if (raw === undefined) return {}
+    try {
+      const settings = normalizePageSettings(raw)
+      if (!settings.migratedFromHiddenModels && Array.isArray((raw as Record<string, unknown>).hiddenModels)) {
+        this.#pendingMigration = { raw, legacy }
       }
+      return settings
+    } catch {
+      return {}
     }
-    if (resolved.exists) this.#loadFailed = true
-    return {}
   }
 
-  /**
-   * Load persisted settings, running the one-time `hiddenModels` ->
-   * `enabledModels` conversion.
-   *
-   * The rewrite is attempted at startup rather than lazily so the file on disk
-   * matches what the running process believes; a failed write is not fatal
-   * (the in-memory result is still correct), and the migration marker makes a
-   * retry idempotent.
-   * @param known - ids the old blacklist rules would have offered, used to
-   *   compute the allowlist; omitted when the directory is not known yet.
-   */
   async load(known?: readonly string[]): Promise<MagpiePageSettings> {
     if (!this.#path) return this.get()
-    // Use the RAW document, not the normalized one: the legacy `hiddenModels`
-    // conversion needs the field `normalizePageSettings` would drop.
-    const resolved = await this.#resolveRaw()
-    if (resolved.raw === undefined) {
-      if (resolved.exists) this.#loadFailed = true
-      this.#settings = {}
-      return this.get()
-    }
-    const { settings, migrated } = migrateLegacySettings(resolved.raw, known)
-    this.#settings = settings
-    if (migrated) await this.persist().catch(() => {})
+    this.#settings = await this.read()
+    await this.finishMigration(known)
     return this.get()
   }
 
-  /**
-   * Adopt a document already read and normalized by {@link read}, then run the
-   * legacy conversion against the directory that is now warm.
-   *
-   * This is the startup path: `read` -> `applyPageSettings` (so the catalog
-   * knows the user's endpoint) -> `catalog.start` (so the directory is real) ->
-   * `hydrate` (so a legacy file converts against the live gateway).
-   * @param raw - the normalized document from {@link read}.
-   * @param known - ids the old blacklist rules would have offered.
-   */
-  async hydrate(raw: MagpiePageSettings, known?: readonly string[]): Promise<MagpiePageSettings> {
-    const { settings, migrated } = migrateLegacySettings(raw, known)
-    this.#settings = settings
-    if (migrated) await this.persist().catch(() => {})
-    this.#emit()
-    return this.get()
+  /** Only re-read a legacy document once the gateway directory is available. */
+  async finishMigration(known?: readonly string[]): Promise<void> {
+    this.#directory = known
+    if (this.#pendingMigration) await this.#enqueue(undefined)
   }
 
   get(): MagpiePageSettings {
     return cloneSettings(this.#settings)
   }
 
-  /** Merge a partial payload, persist, and notify listeners. */
+  /** Merge only submitted fields, never the stale snapshot from this instance. */
   async save(partial: unknown): Promise<MagpiePageSettings> {
-    const normalized = normalizePageSettings(partial)
-    // Guard: after a failed startup read, refuse a partial save (the model-list
-    // autosave posts only `enabledModels`) — persisting the blank in-memory
-    // state would erase credentials we merely failed to load.
-    if (this.#loadFailed && normalized.baseUrl === undefined && normalized.apiKey === undefined) {
-      throw new Error(
-        'dsh-magpie-connect: settings file was unreadable; refusing to overwrite it with a partial save — reload the settings page or restore settings.json',
-      )
-    }
-    this.#settings = { ...this.#settings, ...normalized }
-    await this.persist()
-    // A complete save (both credentials present) proves the state is trustworthy again.
-    if (normalized.baseUrl !== undefined && normalized.apiKey !== undefined) this.#loadFailed = false
-    this.#emit()
+    await this.#enqueue(normalizePageSettings(partial))
     return this.get()
   }
 
@@ -526,50 +462,86 @@ export class SettingsStore {
     }
   }
 
-  async persist(): Promise<void> {
-    if (!this.#path) return
-    // Serialize: one write in flight, so overlapping generations cannot
-    // interleave a read-modify-write or clobber each other's temp file.
-    this.#writeChain = this.#writeChain.then(
-      () => this.#writeNow(),
-      () => this.#writeNow(),
-    )
-    await this.#writeChain
+  #enqueue(patch: MagpiePageSettings | undefined): Promise<void> {
+    const operation = this.#writeChain.then(async () => {
+      if (!patch && this.#pendingMigration?.legacy) {
+        // Do not create or remove files while using the read-only fallback.
+        this.#settings = migrateLegacySettings(this.#pendingMigration.raw, this.#directory ?? undefined).settings
+        this.#pendingMigration = undefined
+      } else if (this.#path) {
+        await this.#commit(this.#path, patch)
+      } else {
+        this.#settings = { ...this.#settings, ...patch }
+      }
+      this.#emit()
+    })
+    this.#writeChain = operation.catch(() => {})
+    return operation
   }
 
-  /**
-   * Write the current state to {@link #path} atomically, then clean up the
-   * pre-0.5 file if this generation had read from it.
-   *
-   * The temp file is a random-suffixed sibling opened with `wx` and renamed
-   * over the target — no `rm` beforehand (that opened a window where the file
-   * did not exist and a concurrent read saw an empty document), and a random
-   * suffix so two generations in one process cannot share a temp name.
-   */
-  async #writeNow(): Promise<void> {
-    const target = this.#path
-    if (!target) return
+  async #commit(target: string, patch: MagpiePageSettings | undefined): Promise<void> {
     const dir = dirname(target)
     await mkdir(dir, { recursive: true, ...(this.#privateDir ? { mode: 0o700 } : {}) })
     if (this.#privateDir) await this.#chmodQuietly(dir, 0o700)
+    // The sidecar survives atomic rename and SQLite releases the lock on exit.
+    // Never block this event loop: a sibling store may need it to finish a write.
+    const sqlite = process.getBuiltinModule?.('node:sqlite')
+    if (!sqlite) throw new Error('dsh-magpie-connect: saving settings requires node:sqlite')
+    const lock = new sqlite.DatabaseSync(`${target}.lock`)
+    try {
+      lock.exec('PRAGMA busy_timeout = 0')
+      const deadline = performance.now() + 5000
+      for (;;) {
+        try {
+          lock.exec('BEGIN IMMEDIATE')
+          break
+        } catch (error) {
+          if ((error as { errcode?: number }).errcode !== 5 || performance.now() >= deadline) throw error
+          await delay(10)
+        }
+      }
+      const source = await this.#resolveRaw()
+      let raw = (source.raw ?? {}) as Record<string, unknown>
+      let current: MagpiePageSettings
+      try {
+        if (source.exists && (source.raw == null || Array.isArray(source.raw))) throw new Error('invalid document')
+        current = normalizePageSettings(raw)
+      } catch {
+        if (!patch?.baseUrl || !patch.apiKey) {
+          throw new Error('dsh-magpie-connect: settings file was unreadable; refusing to overwrite it with a partial save')
+        }
+        raw = {}
+        current = {}
+      }
+      const pending = !current.migratedFromHiddenModels && Array.isArray(raw.hiddenModels)
+      const next = { ...current, ...patch }
+      if (pending && next.enabledModels !== undefined) {
+        // An explicit allowlist saved during warm-up takes precedence.
+        next.migratedFromHiddenModels = true
+      } else if (pending && this.#directory !== null) {
+        Object.assign(next, migrateLegacySettings(raw, this.#directory).settings, patch)
+      }
+      // A pre-0.5 file is read-only until an explicit save succeeds.
+      if (patch || (pending && !source.legacy)) {
+        const document: Record<string, unknown> = { ...raw, ...next }
+        if (next.migratedFromHiddenModels) delete document.hiddenModels
+        await this.#publish(target, document)
+        if (source.legacy && this.#legacyPath) await rm(this.#legacyPath, { force: true }).catch(() => {})
+      }
+      this.#settings = next
+      this.#pendingMigration = pending && !next.migratedFromHiddenModels ? { raw, legacy: false } : undefined
+    } finally {
+      lock.close()
+    }
+  }
+
+  async #publish(target: string, document: Record<string, unknown>): Promise<void> {
     const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
     try {
-      await writeFile(tmp, JSON.stringify(this.#settings, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      await writeFile(tmp, JSON.stringify(document, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
       await rename(tmp, target)
     } finally {
       await rm(tmp, { force: true }).catch(() => {})
-    }
-    // The new file is durable now; only then drop the legacy one. A failed
-    // delete is harmless (the new file is authoritative) and is retried on the
-    // next save because `#legacySource` stays true.
-    if (this.#legacySource && this.#legacyPath) {
-      await rm(this.#legacyPath, { force: true })
-        .then(() => {
-          this.#legacySource = false
-        })
-        .catch(() => {
-          // keep #legacySource so a later save retries the cleanup
-        })
     }
   }
 

@@ -1,5 +1,6 @@
 import './isolate.ts'
 import test from 'node:test'
+import { once } from 'node:events'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -409,6 +410,82 @@ test('concurrent saves from two stores do not clobber each other', async () => {
   // Either write may win, but the file must be complete and valid — never a torn mix.
   assert.ok(['http://a/v1', 'http://b/v1'].includes(onDisk.baseUrl))
   assert.ok(['ka', 'kb'].includes(onDisk.apiKey))
+})
+
+test('two processes saving disjoint edits to the same document preserve both updates', async (t) => {
+  const { fork } = await import('node:child_process')
+  const { writeFileSync, readFileSync } = await import('node:fs')
+  const { newPath } = twoDirs()
+  writeFileSync(newPath, JSON.stringify({ apiKey: 'old', enabledModels: ['a'] }))
+  const worker = join(tmpdir(), 'save-settings.mjs')
+  writeFileSync(worker, `
+    import { SettingsStore } from '${new URL('../src/settings.ts', import.meta.url).href}'
+    const store = new SettingsStore({ path: process.argv[2] })
+    await store.load()
+    process.once('message', async patch => {
+      await store.save(patch)
+      process.disconnect()
+    })
+    process.send('ready')
+  `)
+  const children = [0, 1].map(() => fork(worker, [newPath], { execArgv: [] }))
+  t.after(() => { for (const child of children) if (child.exitCode === null) child.kill() })
+  await Promise.all(children.map(child => once(child, 'message', { signal: AbortSignal.timeout(10_000) })))
+  const exits = children.map(child => once(child, 'exit', { signal: AbortSignal.timeout(10_000) }))
+  children[0]!.send({ apiKey: 'new' })
+  children[1]!.send({ showComposerIcon: false })
+  for (const [code] of await Promise.all(exits)) assert.equal(code, 0)
+  assert.deepEqual(JSON.parse(readFileSync(newPath, 'utf8')), { apiKey: 'new', enabledModels: ['a'], showComposerIcon: false })
+})
+
+test('a competing lock yields to the event loop and the saver reads only after acquiring it', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { readFileSync, writeFileSync } = await import('node:fs')
+  const { newPath } = twoDirs()
+  const store = new SettingsStore({ path: newPath })
+  await store.save({ apiKey: 'old' })
+  const owner = new DatabaseSync(`${newPath}.lock`)
+  owner.exec('BEGIN IMMEDIATE')
+  const pending = store.save({ showComposerIcon: false })
+  try {
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.deepEqual(JSON.parse(readFileSync(newPath, 'utf8')), { apiKey: 'old' })
+    writeFileSync(newPath, JSON.stringify({ apiKey: 'new', extraSetting: 1 }))
+  } finally {
+    owner.close()
+  }
+  await pending
+  assert.deepEqual(JSON.parse(readFileSync(newPath, 'utf8')), { apiKey: 'new', showComposerIcon: false, extraSetting: 1 })
+})
+
+test('a legacy blacklist stays read-only before the first save, and explicit choices win during warm-up', async () => {
+  const { readFileSync, writeFileSync, existsSync } = await import('node:fs')
+  const { newPath, oldPath } = twoDirs()
+  const store = new SettingsStore({ path: newPath, legacyPath: oldPath })
+  const old = JSON.stringify({ apiKey: 'original', hiddenModels: ['b'] })
+  writeFileSync(oldPath, old)
+  assert.deepEqual((await store.load(['a', 'b'])).enabledModels, ['a'])
+  assert.equal(readFileSync(oldPath, 'utf8'), old)
+  assert.equal(existsSync(newPath), false)
+  const next = new SettingsStore({ path: newPath, legacyPath: oldPath })
+  next.replace(await next.read())
+  await next.save({ enabledModels: ['b'] })
+  await next.finishMigration(['a', 'b'])
+  assert.equal(existsSync(oldPath), false)
+  assert.deepEqual(JSON.parse(readFileSync(newPath, 'utf8')), {
+    apiKey: 'original', enabledModels: ['b'], migratedFromHiddenModels: true,
+  })
+})
+
+test('a stale store refuses a partial save after the disk document becomes unreadable', async () => {
+  const { newPath } = twoDirs()
+  const { writeFileSync, readFileSync } = await import('node:fs')
+  const store = new SettingsStore({ path: newPath })
+  await store.save({ apiKey: 'keep-me' })
+  writeFileSync(newPath, '{broken')
+  await assert.rejects(store.save({ showComposerIcon: false }), /unreadable/)
+  assert.equal(readFileSync(newPath, 'utf8'), '{broken')
+  assert.deepEqual(store.get(), { apiKey: 'keep-me' })
 })
 
 test('the plugin-owned state directory and settings file stay private', { skip: process.platform === 'win32' }, async () => {

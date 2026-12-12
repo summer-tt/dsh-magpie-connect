@@ -895,6 +895,38 @@ test('an unreachable gateway still lets a save answer (the refresh wait is bound
   assert.ok(Date.now() - started < 30_000, 'the save answered without waiting out the gateway')
 })
 
+test('startup converts hidden models against the live directory without losing edits made during warm-up', async (t) => {
+  const { server, origin } = await withServer(gatewayBody)
+  t.after(() => server.close())
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  server.removeAllListeners('request')
+  server.on('request', async (_req, res) => {
+    await gate
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(gatewayBody))
+  })
+  const dataDir = mkdtempSync(join(tmpdir(), 'legacy-warm-'))
+  const file = join(dataDir, 'settings.json')
+  const credentials = { baseUrl: origin, apiKey: 'legacy-key' }
+  writeFileSync(file, JSON.stringify({ ...credentials, hiddenModels: ['b'] }))
+  const ctx = stubContext()
+  await apply(ctx, { dataDir, refreshSeconds: 3600 })
+  try {
+    const save = await callRoute(ctx.routes, SETTINGS_API, 'POST', { showComposerIcon: false })
+    assert.equal(save.status, 200)
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).hiddenModels, ['b'])
+  } finally {
+    release()
+  }
+  for (let i = 0; i < 100 && !JSON.parse(readFileSync(file, 'utf8')).migratedFromHiddenModels; i++) await settled(5)
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+    ...credentials, enabledModels: ['a'], migratedFromHiddenModels: true, showComposerIcon: false,
+  })
+  const view = await callRoute(ctx.routes, SETTINGS_API, 'GET')
+  assert.deepEqual((view.payload as { value: { enabledModels: string[] } }).value.enabledModels, ['a'])
+})
+
 test('startup warms the directory with the saved endpoint, not the defaults', async (t) => {
   // Regression: warming the catalog before applying the persisted document
   // pointed it at the patch/default endpoint. That fetch failed, the directory

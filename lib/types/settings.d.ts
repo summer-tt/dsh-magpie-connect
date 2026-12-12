@@ -189,46 +189,15 @@ export declare class SettingsStore {
         legacyPath?: string;
         privateDir?: boolean;
     });
-    /**
-     * Read and normalize the persisted document without touching memory or disk.
-     *
-     * New location first; when it is absent, fall back **read-only** to the
-     * pre-0.5 file so an upgrade shows the user's saved endpoint immediately.
-     *
-     * A file that is *present but unreadable* is NOT treated as "no
-     * configuration": it sets {@link #loadFailed} (blocking a later partial save
-     * from overwriting it with the blank state) and still returns `{}` so callers
-     * have something to render.
-     */
+    /** Apply credentials before the catalog starts. Never convert a blacklist here. */
     read(): Promise<MagpiePageSettings>;
-    /**
-     * Load persisted settings, running the one-time `hiddenModels` ->
-     * `enabledModels` conversion.
-     *
-     * The rewrite is attempted at startup rather than lazily so the file on disk
-     * matches what the running process believes; a failed write is not fatal
-     * (the in-memory result is still correct), and the migration marker makes a
-     * retry idempotent.
-     * @param known - ids the old blacklist rules would have offered, used to
-     *   compute the allowlist; omitted when the directory is not known yet.
-     */
     load(known?: readonly string[]): Promise<MagpiePageSettings>;
-    /**
-     * Adopt a document already read and normalized by {@link read}, then run the
-     * legacy conversion against the directory that is now warm.
-     *
-     * This is the startup path: `read` -> `applyPageSettings` (so the catalog
-     * knows the user's endpoint) -> `catalog.start` (so the directory is real) ->
-     * `hydrate` (so a legacy file converts against the live gateway).
-     * @param raw - the normalized document from {@link read}.
-     * @param known - ids the old blacklist rules would have offered.
-     */
-    hydrate(raw: MagpiePageSettings, known?: readonly string[]): Promise<MagpiePageSettings>;
+    /** Only re-read a legacy document once the gateway directory is available. */
+    finishMigration(known?: readonly string[]): Promise<void>;
     get(): MagpiePageSettings;
-    /** Merge a partial payload, persist, and notify listeners. */
+    /** Merge only submitted fields, never the stale snapshot from this instance. */
     save(partial: unknown): Promise<MagpiePageSettings>;
     /** Replace the whole document (used at startup after load). */
     replace(next: MagpiePageSettings): void;
     onChange(listener: () => void): () => void;
-    persist(): Promise<void>;
 }
