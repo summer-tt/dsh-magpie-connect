@@ -1652,6 +1652,9 @@ export function apply(
     ctx.on?.('agent/created', (created: SessionControlsCreated) => {
       if (currentBackend() === backend) sessionControls.onCreated(created)
     })
+    ctx.on?.('agent/disposed', ({ agent }: Pick<SessionControlsCreated, 'agent'>) => {
+      controlsStore.store.discardInheritance(agent)
+    })
   }
   ctx.on?.('agent/pre-step', (event: SessionControlsStep, next: () => unknown) => {
     if (currentBackend() === backend) sessionControls.observeStep(event.agent, event.modelSelection, event)

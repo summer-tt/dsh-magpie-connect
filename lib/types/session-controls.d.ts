@@ -105,7 +105,11 @@ export declare class SessionControlsStore {
     readonly path: string;
     constructor(path: string);
     withWriter<T>(commit: () => T): T;
-    snapshot(id: string, route: SessionControlRoute, inherited?: SessionControlsSelection): SessionPreferences;
+    discardInheritance(agent: SessionControlsAgent): void;
+    snapshot(id: string, route: SessionControlRoute, inheritance?: {
+        agent: SessionControlsAgent;
+        selection: SessionControlsSelection;
+    }): SessionPreferences;
     peek(id: string, route: SessionControlRoute): SessionPreferences;
     recent(route: SessionControlRoute): SessionControlsSelection;
     initializeDraft(sessionId: string, input: DraftControlsInput, validate: () => SessionControlRoute): void;

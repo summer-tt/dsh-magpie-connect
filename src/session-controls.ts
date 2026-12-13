@@ -126,34 +126,52 @@ export class SessionControlsStore {
   #state?: State
   #stamp?: string
   #writing = false
+  readonly #inherited = new Map<string, { agent: SessionControlsAgent; selection: SessionControlsSelection }>()
   readonly path: string
 
   constructor(path: string) {
     this.path = path
   }
 
-  // Keep the lock through native selection and compensation. No await or
-  // blocking retry here: the other owner may be on the same event loop.
-  withWriter<T>(commit: () => T): T {
+  // A reader taking a new snapshot must not see the interval between
+  // preference replacement and native selection (or its compensation).
+  #locked<T>(write: boolean, operation: () => T): T {
     const sqlite = process.getBuiltinModule?.('node:sqlite')
-    if (!sqlite) throw new Error('Saving session controls requires node:sqlite')
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
+    if (!sqlite) throw new Error('Session controls require node:sqlite')
+    if (write) mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
     const lock = new sqlite.DatabaseSync(`${this.path}.lock`)
     try {
+      // Never wait for another owner on this event loop. BEGIN alone is
+      // deferred, so actually read SQLite before opening the JSON file.
       lock.exec('PRAGMA busy_timeout = 0')
       try {
-        lock.exec('BEGIN IMMEDIATE')
+        lock.exec(write ? 'BEGIN EXCLUSIVE' : 'BEGIN; SELECT count(*) FROM sqlite_schema')
       } catch (error) {
         if ((error as { errcode?: number }).errcode === 5) throw new SessionControlsError(409, 'The session controls are busy')
         throw error
       }
-      // Always read disk once inside the lock, even on coarse timestamp filesystems.
-      this.#stamp = undefined
-      this.#writing = true
-      try { return commit() } finally { this.#writing = false }
+      return operation()
     } finally {
       lock.close()
     }
+  }
+
+  withWriter<T>(commit: () => T): T {
+    return this.#locked(true, () => {
+      this.#stamp = undefined
+      this.#writing = true
+      try {
+        const result = commit()
+        // A failed native append can roll back a provisional session, so
+        // only retire pending inheritance after the whole commit succeeds.
+        for (const key of this.#inherited.keys()) {
+          if (this.#state?.sessions[key]) this.#inherited.delete(key)
+        }
+        return result
+      } finally {
+        this.#writing = false
+      }
+    })
   }
 
   #read(): State {
@@ -165,7 +183,8 @@ export class SessionControlsStore {
       const stat = statSync(this.path, { bigint: true })
       stamp = `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}`
       if (this.#state && stamp === this.#stamp) return this.#state
-      text = readFileSync(this.path, 'utf8')
+      const read = () => readFileSync(this.path, 'utf8')
+      text = this.#writing ? read() : this.#locked(false, read)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         // Existing sessions can continue on the last readable snapshot.
@@ -213,20 +232,45 @@ export class SessionControlsStore {
     this.#state = state
   }
 
-  snapshot(id: string, route: SessionControlRoute, inherited?: SessionControlsSelection): SessionPreferences {
+  discardInheritance(agent: SessionControlsAgent): void {
+    for (const [key, pending] of this.#inherited) {
+      if (pending.agent === agent) this.#inherited.delete(key)
+    }
+  }
+
+  snapshot(id: string, route: SessionControlRoute, inheritance?: { agent: SessionControlsAgent; selection: SessionControlsSelection }): SessionPreferences {
     const key = sessionRouteKey(id, route)
-    return this.#read().sessions[key] ?? this.withWriter(() => {
-      const state = this.#read()
-      if (state.sessions[key]) return state.sessions[key]
-      const initial = effectiveSelection(route, inherited ?? state.recent[routeKey(route)])
-      this.#replace({ ...state, sessions: { ...state.sessions, [key]: initial } })
-      return initial
-    })
+    const existing = this.#read().sessions[key]
+    if (existing) {
+      this.#inherited.delete(key)
+      return existing
+    }
+    if (inheritance && !this.#inherited.has(key)) {
+      this.#inherited.set(key, { agent: inheritance.agent, selection: effectiveSelection(route, inheritance.selection) })
+    }
+    try {
+      return this.withWriter(() => {
+        const state = this.#read()
+        if (state.sessions[key]) return state.sessions[key]
+        const initial = this.#initial(state, key, route)
+        this.#replace({ ...state, sessions: { ...state.sessions, [key]: initial } })
+        return initial
+      })
+    } catch (error) {
+      const pending = this.#inherited.get(key)
+      if (pending && error instanceof SessionControlsError && error.status === 409) return pending.selection
+      throw error
+    }
+  }
+
+  #initial(state: State, key: string, route: SessionControlRoute): SessionControlsSelection {
+    return effectiveSelection(route, this.#inherited.get(key)?.selection ?? state.recent[routeKey(route)])
   }
 
   peek(id: string, route: SessionControlRoute): SessionPreferences {
     const state = this.#read()
-    return state.sessions[sessionRouteKey(id, route)] ?? effectiveSelection(route, state.recent[routeKey(route)])
+    const key = sessionRouteKey(id, route)
+    return state.sessions[key] ?? this.#initial(state, key, route)
   }
 
   recent(route: SessionControlRoute): SessionControlsSelection {
@@ -249,7 +293,7 @@ export class SessionControlsStore {
       const key = sessionRouteKey(sessionId, route)
       // The Agent startup hook can already have captured the implicit defaults.
       // Preserve that snapshot for fields the draft did not set explicitly.
-      const initial = state.sessions[key] ?? effectiveSelection(route, state.recent[routeKey(route)])
+      const initial = state.sessions[key] ?? this.#initial(state, key, route)
       const next: SessionPreferences = { ...initial, ...controls }
       if (controls.contextWindow !== undefined) {
         delete next.pendingWindow
@@ -268,7 +312,7 @@ export class SessionControlsStore {
     const state = this.#read()
     const sessionKey = sessionRouteKey(id, route)
     const recentKey = routeKey(route)
-    const previous = state.sessions[sessionKey] ?? effectiveSelection(route, state.recent[recentKey])
+    const previous = state.sessions[sessionKey] ?? this.#initial(state, sessionKey, route)
     const next: SessionPreferences = { ...previous, ...change }
     if (window !== undefined || change.contextWindow !== undefined) {
       next.pendingWindow = window?.pendingWindow
@@ -615,7 +659,7 @@ export class SessionControls {
       const { origin, parentSession } = agent.session.header
       const parent = origin === 'subagent' && parentSession ? this.#options.agents()?.get(parentSession) : undefined
       const inherited = parent && sameRoute(route, this.#actualSelection(parent))
-        ? this.#options.store.snapshot(parent.id, route)
+        ? { agent, selection: this.#options.store.snapshot(parent.id, route) }
         : undefined
       this.#options.store.snapshot(agent.id, route, inherited)
     } catch (error) {

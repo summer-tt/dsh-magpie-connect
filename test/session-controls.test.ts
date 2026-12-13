@@ -296,6 +296,32 @@ test('fresh and fork children capture the parent step’s actual route only once
   assert.deepEqual(selection(restarted, 'legacyChild'), { ...defaultChoice, speed: 'ultrafast' })
 })
 
+test('a busy startup retains the inherited snapshot until saved, but not after disposal', async (t) => {
+  const path = statePath(t)
+  const f = fixture(path)
+  const parent = stubAgent('parent')
+  add(f, parent)
+  add(f, stubAgent('recency'))
+  assert.equal((await send(f, postRequest('parent', 'speed', 'standard'))).status, 200)
+  assert.equal((await send(f, postRequest('recency', 'speed', 'ultrafast'))).status, 200)
+  const child = stubAgent('child', sol, parent.id)
+  const disposed = stubAgent('disposed', sol, parent.id)
+  const lock = new DatabaseSync(`${path}.lock`)
+  try {
+    lock.exec('BEGIN EXCLUSIVE')
+    add(f, child)
+    add(f, disposed)
+    assert.equal(selection(f, child.id)?.speed, 'standard')
+  } finally {
+    lock.close()
+  }
+  f.store.discardInheritance(disposed)
+  assert.equal((await send(f, postRequest('parent', 'speed', 'fast'))).status, 200)
+  assert.equal(selection(f, child.id)?.speed, 'standard')
+  assert.equal(selection(f, disposed.id)?.speed, 'fast')
+  assert.equal(selection(fixture(path), child.id)?.speed, 'standard')
+})
+
 test('owner route rejects invalid writes and checks idle, identity and route under reservation', async (t) => {
   const path = statePath(t)
   const f = fixture(path)
@@ -693,6 +719,27 @@ test('a busy writer rejects a batch without changing preferences or the native m
   assert.equal((await send(f, batchRequest(changes, original.revision))).status, 200)
 })
 
+test('a separate process cannot observe preferences awaiting native confirmation', async (t) => {
+  const path = statePath(t)
+  const f = batchFixture(path)
+  const original = await batchView(f)
+  const child = `
+    import { SessionControlsStore } from ${JSON.stringify(new URL('../src/session-controls.ts', import.meta.url))}
+    const store = new SessionControlsStore(process.argv[1])
+    try { console.log(store.peek('target', ${JSON.stringify(sol)}).speed) }
+    catch (error) { if (error.status !== 409) throw error; console.log('busy') }
+  `
+  const read = () => execFileSync(process.execPath, ['--input-type=module', '-e', child, path], { encoding: 'utf8', timeout: 10000 }).trim()
+  let observed: string | undefined
+  f.agent.model.select = () => {
+    observed = read()
+    throw new Error('native append failed')
+  }
+  assert.equal((await send(f, batchRequest({ speed: 'ultrafast', reasoningEffort: 'high' }, original.revision))).status, 500)
+  assert.equal(observed, 'busy')
+  assert.equal(read(), original.speed.value)
+})
+
 test('native write failure restores session and recent preferences and reports failed compensation', async (t) => {
   const path = statePath(t)
   const f = batchFixture(path)
@@ -875,4 +922,19 @@ test('apply registers GET/POST on connection.fetch and shares lifecycle data wit
   assert.deepEqual(defaultSaves, [sol])
   initiator = target
   assert.equal(adapter.resolveModel(sol.provider, sol.model).context.contextWindow, 872_000)
+
+  const child = stubAgent('short-lived', sol, parent.id)
+  const disposed = handlers.get('agent/disposed') as ((payload: { agent: StubAgent }) => void) | undefined
+  assert.ok(disposed)
+  const lock = new DatabaseSync(`${path}.lock`)
+  try {
+    lock.exec('BEGIN EXCLUSIVE')
+    created({ agent: child, source: 'startup' })
+    disposed({ agent: child })
+  } finally {
+    lock.close()
+  }
+  agents.set(child.id, stubAgent(child.id))
+  const restored = await (await route.fetch(getRequest(child.id))).json()
+  assert.equal(restored.value.speed.value, 'ultrafast', 'disposed child must not supply a later session’s initial speed')
 })

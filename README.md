@@ -67,7 +67,7 @@ dsh plugin --profile web add git+https://github.com/summer-tt/dsh-magpie-connect
 
 全新 profile 使用 pnpm 12 时，如果提示 `ERR_PNPM_IGNORED_BUILDS` 并列出 `@google/genai` 和 `protobufjs`，可在该 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 中把这两项设为 `false` 后重新安装，明确跳过这两个间接依赖的构建脚本。已有配置按 profile 原有策略处理。
 
-**需要**：DSH 的 web profile、Node.js ≥ 20、能访问网关。
+使用 DSH 的 web profile，并确保 Host 能访问网关。插件声明支持的 DSH 版本范围为 `>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-alpha.1 <0.3.0-0`。运行时还需满足所用 DSH 版本对 Node.js 的要求。虽然包清单的 Node.js 下限是 20，读取和保存会话偏好、保存网关设置都需要可用的内置 `node:sqlite` 和支持 SQLite 文件锁的文件系统，Node.js 20 无法提供这些功能。DSH `0.2.2-rc.5` 要求 Node.js `>=24.9.0`。
 
 ## 使用
 
@@ -135,6 +135,8 @@ Magpie 网关把资源库里的 MCP 服务聚合成一个 MCP 服务器。在 **
 每次保存时，插件在文件锁内读取最新配置，只合并本次提交的字段。多个进程修改同一字段时，以最后一次成功保存的值为准。写入需要 Node.js 内置的 `node:sqlite` 和支持 SQLite 文件锁的文件系统。运行期间请保留同目录的 `settings.json.lock`。如果无法取得文件锁，插件会拒绝写入。使用旧版插件或手动编辑文件时，请避免与设置页同时保存。
 
 `session-controls.json` 单独保存会话偏好、最近选择、窗口调整状态和草稿初始化回执。共用 `dataDir` 的进程通过 `session-controls.json.lock` 协调写入，请保留这个文件。保存时若其他进程正在写入，或批次携带的 `expectedRevision` 已过期，接口返回 `409`。重新读取当前值、核对自己的修改后再提交。旧版单字段请求没有版本号，按成功保存的顺序更新指定字段。
+
+写入进程会持有排他锁，直到 DSH 确认原生模型选择或插件完成回滚。其他进程读取期间如果遇到写锁，会沿用上一次确认的快照。没有可用快照时，接口返回 `409`。子 Agent 启动时如果已经取得父会话偏好但无法立即写入，插件会在内存中保留这份继承值，下次访问时重试保存。保存成功或子 Agent 销毁时清理这份临时记录。
 
 进程退出时系统释放文件锁。重启后插件读取上次原子替换成功的 JSON 文件，不会导入遗留的临时文件。如果文件损坏，请先停止共用该目录的写入进程，备份损坏文件并从可信备份恢复。推理等级由 DSH 会话单独记录，若进程在更新两个文件之间退出，请同时核对推理等级和会话偏好。
 
