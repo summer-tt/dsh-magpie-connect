@@ -104,6 +104,7 @@ export declare class SessionControlsStore {
     #private;
     readonly path: string;
     constructor(path: string);
+    withWriter<T>(commit: () => T): T;
     snapshot(id: string, route: SessionControlRoute, inherited?: SessionControlsSelection): SessionPreferences;
     peek(id: string, route: SessionControlRoute): SessionPreferences;
     recent(route: SessionControlRoute): SessionControlsSelection;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import {
   isContextWindow,
@@ -124,19 +124,56 @@ function validPreferences(value: unknown): value is SessionPreferences {
 /** Local owner state, shared by overlapping plugin generations in one DSH Host. */
 export class SessionControlsStore {
   #state?: State
+  #stamp?: string
+  #writing = false
   readonly path: string
 
   constructor(path: string) {
     this.path = path
   }
 
-  #read(): State {
-    if (this.#state) return this.#state
-    let text: string
+  // Keep the lock through native selection and compensation. No await or
+  // blocking retry here: the other owner may be on the same event loop.
+  withWriter<T>(commit: () => T): T {
+    const sqlite = process.getBuiltinModule?.('node:sqlite')
+    if (!sqlite) throw new Error('Saving session controls requires node:sqlite')
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
+    const lock = new sqlite.DatabaseSync(`${this.path}.lock`)
     try {
+      lock.exec('PRAGMA busy_timeout = 0')
+      try {
+        lock.exec('BEGIN IMMEDIATE')
+      } catch (error) {
+        if ((error as { errcode?: number }).errcode === 5) throw new SessionControlsError(409, 'The session controls are busy')
+        throw error
+      }
+      // Always read disk once inside the lock, even on coarse timestamp filesystems.
+      this.#stamp = undefined
+      this.#writing = true
+      try { return commit() } finally { this.#writing = false }
+    } finally {
+      lock.close()
+    }
+  }
+
+  #read(): State {
+    let text: string
+    let stamp: string
+    try {
+      // Atomic replacement changes inode. Stat before reading so a racing
+      // rename can only cause a redundant reload, never pin an old snapshot.
+      const stat = statSync(this.path, { bigint: true })
+      stamp = `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}`
+      if (this.#state && stamp === this.#stamp) return this.#state
       text = readFileSync(this.path, 'utf8')
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        // Existing sessions can continue on the last readable snapshot.
+        // A writer must never publish that fallback over unreadable data.
+        if (!this.#writing && this.#state) return this.#state
+        throw error
+      }
+      this.#stamp = undefined
       return (this.#state = { version: 1, recent: {}, sessions: {} })
     }
     const raw: unknown = JSON.parse(text)
@@ -146,6 +183,7 @@ export class SessionControlsStore {
         !Object.values(raw.draftInitializations).every(validDraftReceipt)))) {
       throw new Error('Invalid session controls state')
     }
+    this.#stamp = stamp
     return (this.#state = {
       version: 1,
       recent: raw.recent as State['recent'],
@@ -155,8 +193,8 @@ export class SessionControlsStore {
   }
 
   #replace(state: State): void {
+    if (!this.#writing) throw new Error('Session controls writer lock required')
     const text = JSON.stringify(state)
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
     const temporary = `${this.path}.${randomUUID()}.tmp`
     const file = openSync(temporary, 'wx', 0o600)
     try {
@@ -171,17 +209,19 @@ export class SessionControlsStore {
       try { rmSync(temporary, { force: true }) } catch { /* Keep the original write error. */ }
       throw error
     }
+    this.#stamp = undefined
     this.#state = state
   }
 
   snapshot(id: string, route: SessionControlRoute, inherited?: SessionControlsSelection): SessionPreferences {
-    const state = this.#read()
     const key = sessionRouteKey(id, route)
-    const existing = state.sessions[key]
-    if (existing) return existing
-    const initial = effectiveSelection(route, inherited ?? state.recent[routeKey(route)])
-    this.#replace({ ...state, sessions: { ...state.sessions, [key]: initial } })
-    return initial
+    return this.#read().sessions[key] ?? this.withWriter(() => {
+      const state = this.#read()
+      if (state.sessions[key]) return state.sessions[key]
+      const initial = effectiveSelection(route, inherited ?? state.recent[routeKey(route)])
+      this.#replace({ ...state, sessions: { ...state.sessions, [key]: initial } })
+      return initial
+    })
   }
 
   peek(id: string, route: SessionControlRoute): SessionPreferences {
@@ -194,30 +234,32 @@ export class SessionControlsStore {
   }
 
   initializeDraft(sessionId: string, input: DraftControlsInput, validate: () => SessionControlRoute): void {
-    const state = this.#read()
-    const receiptKey = JSON.stringify(sessionId)
-    const { controls } = input
-    const previous = state.draftInitializations?.[receiptKey]
-    if (previous) {
-      if (sameRoute(input, previous) && controls.speed === previous.controls.speed &&
-        controls.contextWindow === previous.controls.contextWindow) return
-      throw new DraftModelControlsInvalidError('This session already has a different Magpie draft initialization')
-    }
+    this.withWriter(() => {
+      const state = this.#read()
+      const receiptKey = JSON.stringify(sessionId)
+      const { controls } = input
+      const previous = state.draftInitializations?.[receiptKey]
+      if (previous) {
+        if (sameRoute(input, previous) && controls.speed === previous.controls.speed &&
+          controls.contextWindow === previous.controls.contextWindow) return
+        throw new DraftModelControlsInvalidError('This session already has a different Magpie draft initialization')
+      }
 
-    const route = validate()
-    const key = sessionRouteKey(sessionId, route)
-    // The Agent startup hook can already have captured the implicit defaults.
-    // Preserve that snapshot for fields the draft did not set explicitly.
-    const initial = state.sessions[key] ?? this.recent(route)
-    const next: SessionPreferences = { ...initial, ...controls }
-    if (controls.contextWindow !== undefined) {
-      delete next.pendingWindow
-      delete next.windowWarning
-    }
-    this.#replace({
-      ...state,
-      sessions: { ...state.sessions, [key]: next },
-      draftInitializations: { ...state.draftInitializations, [receiptKey]: input },
+      const route = validate()
+      const key = sessionRouteKey(sessionId, route)
+      // The Agent startup hook can already have captured the implicit defaults.
+      // Preserve that snapshot for fields the draft did not set explicitly.
+      const initial = state.sessions[key] ?? effectiveSelection(route, state.recent[routeKey(route)])
+      const next: SessionPreferences = { ...initial, ...controls }
+      if (controls.contextWindow !== undefined) {
+        delete next.pendingWindow
+        delete next.windowWarning
+      }
+      this.#replace({
+        ...state,
+        sessions: { ...state.sessions, [key]: next },
+        draftInitializations: { ...state.draftInitializations, [receiptKey]: input },
+      })
     })
   }
 
@@ -226,8 +268,8 @@ export class SessionControlsStore {
     const state = this.#read()
     const sessionKey = sessionRouteKey(id, route)
     const recentKey = routeKey(route)
-    const previous = this.peek(id, route)
-    const next = { ...previous, ...change }
+    const previous = state.sessions[sessionKey] ?? effectiveSelection(route, state.recent[recentKey])
+    const next: SessionPreferences = { ...previous, ...change }
     if (window !== undefined || change.contextWindow !== undefined) {
       next.pendingWindow = window?.pendingWindow
       next.windowWarning = window?.windowWarning
@@ -244,19 +286,21 @@ export class SessionControlsStore {
   }
 
   settleWindow(id: string, route: SessionControlRoute, candidate: PendingWindow, reason?: WindowWarningReason): void {
-    const state = this.#read()
-    const key = sessionRouteKey(id, route)
-    const previous = state.sessions[key]
-    if (previous?.pendingWindow?.id !== candidate.id ||
-      effectiveSelection(route, previous).contextWindow !== candidate.retained) return
-    const next: SessionPreferences = { ...previous, pendingWindow: undefined }
-    if (reason === undefined) {
-      next.contextWindow = candidate.target
-      next.windowWarning = undefined
-    } else {
-      next.windowWarning = { ...candidate, reason }
-    }
-    this.#replace({ ...state, sessions: { ...state.sessions, [key]: next } })
+    this.withWriter(() => {
+      const state = this.#read()
+      const key = sessionRouteKey(id, route)
+      const previous = state.sessions[key]
+      if (previous?.pendingWindow?.id !== candidate.id ||
+        effectiveSelection(route, previous).contextWindow !== candidate.retained) return
+      const next: SessionPreferences = { ...previous, pendingWindow: undefined }
+      if (reason === undefined) {
+        next.contextWindow = candidate.target
+        next.windowWarning = undefined
+      } else {
+        next.windowWarning = { ...candidate, reason }
+      }
+      this.#replace({ ...state, sessions: { ...state.sessions, [key]: next } })
+    })
   }
 }
 
@@ -740,7 +784,23 @@ export class SessionControls {
   }
 
   #commit(agent: SessionControlsAgent, request: Change, route: SessionControlRoute,
-    patch: SessionControlsSelection, nextSelection: SessionModelSelection | undefined, running = false): SessionControlsView {
+    patch: SessionControlsSelection, nextSelection: SessionModelSelection | undefined, running = false,
+    expectedRevision = request.expectedRevision): SessionControlsView {
+    const enabled = this.#enabled(route)
+    const commit = () => {
+      if (expectedRevision !== undefined) {
+        const previous = enabled ? this.#options.store.peek(request.sessionId, route) : undefined
+        if (expectedRevision !== this.#view(agent, route, previous).revision) {
+          throw new SessionControlsError(409, 'The session controls changed')
+        }
+      }
+      return this.#commitSelection(agent, request, route, patch, nextSelection, running)
+    }
+    return enabled ? this.#options.store.withWriter(commit) : commit()
+  }
+
+  #commitSelection(agent: SessionControlsAgent, request: Change, route: SessionControlRoute,
+    patch: SessionControlsSelection, nextSelection: SessionModelSelection | undefined, running: boolean): SessionControlsView {
     const before = agent.model.current()!
     const select = agent.model.select?.bind(agent.model)
     let window: WindowState | undefined
@@ -812,10 +872,6 @@ export class SessionControls {
       const { route, patch, nextSelection } = this.#change(agent, request)
       if (!this.#supportsRunningEdits(route)) throw new SessionControlsError(400, 'Running session controls are unavailable for this model')
       if (!this.#options.catalogHasModel?.(route.model)) throw new SessionControlsError(400, 'Select an available model before changing session controls')
-      const snapshot = this.#enabled(route) ? this.#options.store.peek(request.sessionId, route) : undefined
-      if (request.expectedRevision !== this.#view(agent, route, snapshot).revision) {
-        throw new SessionControlsError(409, 'The session controls changed')
-      }
       return this.#commit(agent, request, route, patch, nextSelection, running)
     }
     if (agent.status === 'running') return commit(requestSignal, true)
@@ -837,30 +893,26 @@ export class SessionControls {
             throw new SessionControlsError(409, 'The session or its controls changed')
           }
         }
-        const view = (route: SessionControlRoute) => this.#view(agent, route,
-          this.#enabled(route) ? this.#options.store.peek(request.sessionId, route) : undefined)
         checkActive()
-        const change = this.#change(agent, request)
-        if (request.batch) {
-          const revision = view(change.route).revision
-          if (request.expectedRevision !== undefined && request.expectedRevision !== revision) {
-            throw new SessionControlsError(409, 'The session controls changed')
-          }
-          if (change.nextSelection) {
-            try {
-              // Validate the proposed effort without materializing native default effort.
-              await this.#options.validateSelection?.(change.nextSelection, active)
-            } catch (error) {
-              checkActive()
-              throw new SessionControlsError(400, error instanceof Error ? error.message : 'Invalid session model selection')
-            }
+        const { route, patch, nextSelection } = this.#change(agent, request)
+        let revision = request.expectedRevision
+        if (request.batch && nextSelection) {
+          const snapshot = this.#enabled(route) ? this.#options.store.peek(request.sessionId, route) : undefined
+          const before = this.#view(agent, route, snapshot).revision
+          if (revision !== undefined && revision !== before) throw new SessionControlsError(409, 'The session controls changed')
+          // Even a legacy batch without a revision must not overwrite changes
+          // that occurred during asynchronous selection validation.
+          revision = before
+          try {
+            await this.#options.validateSelection?.(nextSelection, active)
+          } catch (error) {
             checkActive()
-            if (revision !== view(change.route).revision) throw new SessionControlsError(409, 'The session controls changed')
-            this.#change(agent, request)
+            throw new SessionControlsError(400, error instanceof Error ? error.message : 'Invalid session model selection')
           }
+          checkActive()
+          this.#change(agent, request)
         }
-        // Do not yield between the last check, preference replacement and native append.
-        return this.#commit(agent, request, change.route, change.patch, change.nextSelection)
+        return this.#commit(agent, request, route, patch, nextSelection, false, revision)
       })
     } catch {
       // rc.5 throws synchronously when another maintenance task owns the idle phase.

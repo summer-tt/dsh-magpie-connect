@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -652,13 +654,56 @@ test('batch rechecks the native effort after asynchronous validation', async (t)
   assert.deepEqual(f.selected, [])
 })
 
+test('another process invalidates cached revisions and keeps its draft receipt across later saves', async (t) => {
+  const path = statePath(t)
+  const f = batchFixture(path)
+  const original = await batchView(f)
+  const route = resolveConfig({ providerId: sol.provider }).sessionControlRoutes.find(r => r.model === sol.model)!
+  const child = `
+    import { SessionControlsStore } from ${JSON.stringify(new URL('../src/session-controls.ts', import.meta.url))}
+    const store = new SessionControlsStore(process.argv[1])
+    const route = JSON.parse(process.argv[2])
+    for (const id of ['target', 'other']) store.initializeDraft(id,
+      { provider: route.provider, model: route.model, controls: { speed: 'standard' } }, () => route)
+  `
+  execFileSync(process.execPath, ['--input-type=module', '-e', child, path, JSON.stringify(route)], { timeout: 10000 })
+  assert.equal((await send(f, batchRequest({ speed: 'ultrafast' }, original.revision))).status, 409)
+  const current = await batchView(f)
+  assert.equal(current.speed.value, 'standard')
+  assert.equal((await send(f, batchRequest({ speed: 'ultrafast' }, current.revision))).status, 200)
+  const reopened = new SessionControlsStore(path)
+  assert.equal(reopened.peek('other', route).speed, 'standard')
+  assert.throws(() => reopened.initializeDraft('other', { ...sol, controls: { speed: 'fast' } }, () => route), /already/)
+})
+
+test('a busy writer rejects a batch without changing preferences or the native model', async (t) => {
+  const path = statePath(t)
+  const f = batchFixture(path)
+  const original = await batchView(f)
+  const lock = new DatabaseSync(`${path}.lock`)
+  const changes = { speed: 'standard', reasoningEffort: 'high' }
+  try {
+    lock.exec('BEGIN IMMEDIATE')
+    assert.equal((await send(f, batchRequest(changes, original.revision))).status, 409)
+    assert.deepEqual(f.selected, [])
+    assert.deepEqual(await batchView(f), original)
+  } finally {
+    lock.close()
+  }
+  assert.equal((await send(f, batchRequest(changes, original.revision))).status, 200)
+})
+
 test('native write failure restores session and recent preferences and reports failed compensation', async (t) => {
   const path = statePath(t)
   const f = batchFixture(path)
   const original = await batchView(f)
   const before = readFileSync(path, 'utf8')
   const select = f.agent.model.select!
+  let contested = false
   f.agent.model.select = (next) => {
+    const competing = new SessionControlsStore(path)
+    assert.throws(() => competing.initializeDraft('other', { ...sol, controls: { speed: 'fast' } }, () => sol), { status: 409 })
+    contested = true
     select(next)
     if (next.reasoningEffort === 'high') throw new Error('native append failed after changing the selection')
   }
@@ -666,6 +711,7 @@ test('native write failure restores session and recent preferences and reports f
   assert.equal((await send(f, batchRequest(changes, original.revision))).status, 500)
   assert.equal(readFileSync(path, 'utf8'), before)
   assert.deepEqual(await batchView(f), original)
+  assert.equal(contested, true)
   assert.deepEqual(f.selected, [{ ...sol, reasoningEffort: 'high' }, sol])
   assert.deepEqual(f.defaults, [])
 
