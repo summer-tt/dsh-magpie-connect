@@ -33,7 +33,7 @@ interface StubAgent extends SessionControlsAgent {
   runMaintenance: NonNullable<SessionControlsAgent['runMaintenance']>
 }
 
-function stubAgent(id: string, route: Route = sol, parent?: string): StubAgent {
+function stubAgent(id: string, route: Route = sol, parent?: string, origin: 'subagent' | 'side' | 'rewind' = 'subagent'): StubAgent {
   const agent: StubAgent = {
     id,
     status: 'idle' as SessionControlsAgent['status'],
@@ -42,7 +42,7 @@ function stubAgent(id: string, route: Route = sol, parent?: string): StubAgent {
     busy: false,
     session: {
       id,
-      header: parent ? { parentSession: parent, origin: 'subagent' } : {},
+      header: parent ? { parentSession: parent, origin } : {},
       requestHeader: () => agent.active && { config: agent.active },
     },
     model: { current: () => agent.selected },
@@ -294,6 +294,75 @@ test('fresh and fork children capture the parent step’s actual route only once
   assert.equal((await send(restarted, postRequest('recency', 'speed', 'ultrafast'))).status, 200)
   add(restarted, stubAgent('legacyChild', sol, parent.id), 'resume')
   assert.deepEqual(selection(restarted, 'legacyChild'), { ...defaultChoice, speed: 'ultrafast' })
+})
+
+for (const resident of [true, false]) {
+  test(`side sessions snapshot both controls from a ${resident ? 'resident' : 'nonresident'} parent on the same route`, async (t) => {
+    const path = statePath(t)
+    const f = fixture(path)
+    const parent = stubAgent('parent')
+    add(f, parent)
+    add(f, stubAgent('recent'))
+    const inherited = { speed: 'standard', contextWindow: 872_000 }
+    const recent = { speed: 'ultrafast', contextWindow: 272_000 }
+    for (const [field, value] of Object.entries(inherited)) {
+      assert.equal((await send(f, postRequest(parent.id, field, value))).status, 200)
+    }
+    for (const [field, value] of Object.entries(recent)) {
+      assert.equal((await send(f, postRequest('recent', field, value))).status, 200)
+    }
+
+    const host = resident ? f : fixture(path)
+    const side = stubAgent('side', sol, parent.id, 'side')
+    add(host, side)
+    assert.deepEqual(selection(host, side.id), inherited)
+    assert.deepEqual(selection(host, 'unrelated'), recent)
+
+    assert.equal((await send(f, postRequest(parent.id, 'speed', 'fast'))).status, 200)
+    assert.equal((await send(host, postRequest(side.id, 'contextWindow', 500_000))).status, 200)
+    const restarted = fixture(path)
+    add(restarted, parent, 'resume')
+    add(restarted, side)
+    assert.deepEqual(selection(restarted, side.id), { ...inherited, contextWindow: 500_000 })
+    assert.deepEqual(selection(restarted, parent.id), { ...inherited, speed: 'fast' })
+  })
+}
+
+test('a nonresident parent without a matching snapshot leaves side sessions on recent defaults without seeding the parent', async (t) => {
+  const path = statePath(t)
+  const f = fixture(path)
+  add(f, stubAgent('parent', astra))
+  add(f, stubAgent('recent'))
+  assert.equal((await send(f, postRequest('recent', 'speed', 'standard'))).status, 200)
+  assert.equal((await send(f, postRequest('recent', 'contextWindow', 272_000))).status, 200)
+
+  const restarted = fixture(path)
+  add(restarted, stubAgent('side', sol, 'parent', 'side'))
+  assert.deepEqual(selection(restarted, 'side'), { speed: 'standard', contextWindow: 272_000 })
+  assert.equal((await send(f, postRequest('recent', 'speed', 'ultrafast'))).status, 200)
+  assert.deepEqual(selection(restarted, 'parent'), { speed: 'ultrafast', contextWindow: 272_000 })
+})
+
+test('side sessions with a mismatched live route, rewinds and subagents without a live parent keep recent defaults', async (t) => {
+  const f = fixture(statePath(t))
+  const parent = stubAgent('parent')
+  add(f, parent)
+  add(f, stubAgent('recent'))
+  assert.equal((await send(f, postRequest('recent', 'speed', 'standard'))).status, 200)
+  assert.equal((await send(f, postRequest('recent', 'contextWindow', 272_000))).status, 200)
+  const recent = { speed: 'standard', contextWindow: 272_000 }
+  for (const route of [astra, { ...sol, provider: 'other' }]) {
+    parent.selected = route
+    const side = stubAgent(`side-${route.provider}`, sol, parent.id, 'side')
+    add(f, side)
+    assert.deepEqual(selection(f, side.id), recent)
+  }
+  parent.selected = sol
+  add(f, stubAgent('rewind', sol, parent.id, 'rewind'))
+  assert.deepEqual(selection(f, 'rewind'), recent)
+  f.agents.delete(parent.id)
+  add(f, stubAgent('subagent', sol, parent.id))
+  assert.deepEqual(selection(f, 'subagent'), recent)
 })
 
 test('a busy startup retains the inherited snapshot until saved, but not after disposal', async (t) => {

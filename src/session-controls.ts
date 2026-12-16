@@ -657,11 +657,19 @@ export class SessionControls {
     if (!route || !this.#enabled(route)) return
     try {
       const { origin, parentSession } = agent.session.header
-      const parent = origin === 'subagent' && parentSession ? this.#options.agents()?.get(parentSession) : undefined
-      const inherited = parent && sameRoute(route, this.#actualSelection(parent))
-        ? { agent, selection: this.#options.store.snapshot(parent.id, route) }
-        : undefined
-      this.#options.store.snapshot(agent.id, route, inherited)
+      const { store } = this.#options
+      let inherited: SessionControlsSelection | undefined
+      if (parentSession && (origin === 'subagent' || origin === 'side')) {
+        const parent = this.#options.agents()?.get(parentSession)
+        if (parent && sameRoute(route, this.#actualSelection(parent))) {
+          inherited = store.snapshot(parent.id, route)
+        } else if (!parent && origin === 'side') {
+          // Side conversations can fork stored history without resuming the parent.
+          // Look up only the seeded provider/model, without creating a parent entry.
+          inherited = store.peek(parentSession, route)
+        }
+      }
+      store.snapshot(agent.id, route, inherited && { agent, selection: inherited })
     } catch (error) {
       this.#options.warn(error)
     }
