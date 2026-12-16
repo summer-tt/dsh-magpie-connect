@@ -24,6 +24,7 @@ type TextBlock = {
  * host version; the fields mirror `@deepseek-ai/dsh-tools`'s contract.
  */
 export interface DshToolDefinition {
+    host: 'independent';
     name: string;
     description: string;
     parameters: Record<string, unknown>;

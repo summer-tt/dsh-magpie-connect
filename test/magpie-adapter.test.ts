@@ -30,7 +30,7 @@ function catalogStub(entries: Record<string, { image?: boolean; reasoning?: bool
 
 test('MagpieAdapter implements the full dsh-llm adapter surface', () => {
   const adapter = testAdapter(new ModelCatalog())
-  for (const method of ['providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'listModels', 'resolveModel', 'prepareCall', 'stream']) {
+  for (const method of ['providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'imageRequestTarget', 'assertImageBatch', 'listModels', 'resolveModel', 'prepareCall', 'stream']) {
     assert.equal(typeof (adapter as unknown as Record<string, unknown>)[method], 'function', `missing method: ${method}`)
   }
 })

@@ -67,7 +67,7 @@ dsh plugin --profile web add git+https://github.com/summer-tt/dsh-magpie-connect
 
 全新 profile 使用 pnpm 12 时，如果提示 `ERR_PNPM_IGNORED_BUILDS` 并列出 `@google/genai` 和 `protobufjs`，可在该 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 中把这两项设为 `false` 后重新安装，明确跳过这两个间接依赖的构建脚本。已有配置按 profile 原有策略处理。
 
-使用 DSH 的 web profile，并确保 Host 能访问网关。插件声明支持的 DSH 版本范围为 `>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-alpha.1 <0.3.0-0`。运行时还需满足所用 DSH 版本对 Node.js 的要求。虽然包清单的 Node.js 下限是 20，读取和保存会话偏好、保存网关设置都需要可用的内置 `node:sqlite` 和支持 SQLite 文件锁的文件系统，Node.js 20 无法提供这些功能。DSH `0.2.2-rc.5` 要求 Node.js `>=24.9.0`。
+使用 DSH 的 web profile，并确保 Host 能访问网关。插件声明支持的 DSH 版本范围为 `>=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-alpha.1 <0.4.0-0`。运行时还需满足所用 DSH 版本对 Node.js 的要求。虽然包清单的 Node.js 下限是 20，读取和保存会话偏好、保存网关设置都需要可用的内置 `node:sqlite` 和支持 SQLite 文件锁的文件系统，Node.js 20 无法提供这些功能。DSH `0.3.0-rc.2` 要求 Node.js `^24.22.3 || >=26.13.1`。
 
 ## 使用
 
@@ -165,8 +165,9 @@ Magpie 网关把资源库里的 MCP 服务聚合成一个 MCP 服务器。在 **
 
 **发图失败？**
 
-只有网关声明支持图片的模型才能收图。如果给纯文本模型发图，会直接报错而不是静默丢弃。
-另外，图片需要通过 harness 的附件服务读取，在没有该服务的组合里也会失败。
+只有明确支持图片的模型才能收图。图片需要通过 Harness 的附件服务读取，缺少该服务时无法发送。
+
+在提供 `LlmRuntime.assertImageBatch` 的 Core 中，跨会话转图会先按目标模型和本地附件检查整批图片，无需请求网关。Magpie 使用每张编码后 1 MiB 的上限，批次检查采用 DSH pi-ai 的默认预算，最多 50 张，转成 base64 后共 20 MiB。重复图片每次都计入预算。消息工具或 Host 还可以设置更低的上限。预检只覆盖本次发送的图片，实际请求还受历史内容和网关限制。
 
 ## 进阶用法
 

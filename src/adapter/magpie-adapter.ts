@@ -12,10 +12,13 @@ import { toStreamChunks, type HarnessChunk, type PiEvent } from './events.ts'
 import {
   contentHasImage,
   contentHasRetainedImage,
+  prepareRequestImages,
+  requestImageTarget,
   toPiContext,
   toPiContextWithImages,
   type AttachmentStore,
   type HarnessGenerateOptions,
+  type ImageAttachmentRef,
 } from './messages.ts'
 import { withStallTimeout } from './watchdog.ts'
 import { WINDOW_BUDGET_FAILED } from '../session-controls.ts'
@@ -26,7 +29,7 @@ import { WINDOW_BUDGET_FAILED } from '../session-controls.ts'
  * Responses API for responses-only models (Muse Spark / Codex / Grok lanes).
  *
  * Adapter contract: dsh-llm LlmAdapter (providerInfo/providerRetryPolicy/
- * imageRequestPricing/listModels/resolveModel/prepareCall/stream) —
+ * imageRequestPricing/imageRequestTarget/assertImageBatch/listModels/resolveModel/prepareCall/stream) —
  * structural, no host import.
  *
  * Images resolve through the harness attachment service; thinking levels come
@@ -141,6 +144,19 @@ interface CallSnapshot {
 
 const DEFAULT_CONTEXT_WINDOW = 262144
 const DEFAULT_MAX_TOKENS = 32768
+// Use DSH's pi-ai defaults for incoming batches. The gateway catalog only
+// advertises image support, so this is a local admission policy.
+const MAX_BATCH_IMAGES = 50
+const MAX_BATCH_BASE64_BYTES = 20 * 1024 * 1024
+
+function checkImageLimit(actual: number, limit: number, unit: string): void {
+  if (actual > limit) {
+    throw Object.assign(new Error(`Magpie image batch has ${actual} ${unit}, limit ${limit} ${unit}.`), {
+      code: 'IMAGE_BATCH_LIMIT_EXCEEDED',
+    })
+  }
+}
+
 const SERVICE_TIERS: Partial<Record<NonNullable<SessionControls['speed']>, string>> = {
   fast: 'priority',
   ultrafast: 'ultrafast',
@@ -351,6 +367,38 @@ export class MagpieAdapter {
    */
   imageRequestPricing(_provider: string, _model: string): undefined {
     return undefined
+  }
+
+  imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef) {
+    return requestImageTarget(image)
+  }
+
+  /** Check just the submitted images, without opening a gateway request or touching session controls. */
+  async assertImageBatch(provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (refs.length === 0) return
+    if (provider !== this.#providerId || this.#catalog.supportsImage?.(model) !== true) {
+      throw Object.assign(new Error('The target model does not support image input.'), { code: 'IMAGE_BATCH_UNSUPPORTED' })
+    }
+    checkImageLimit(refs.length, MAX_BATCH_IMAGES, 'images')
+    const attachments = this.#resolveAttachments?.()
+    if (!attachments) throw new Error('dsh-magpie-connect: image input requires the attachment service')
+    const versions = await prepareRequestImages([
+      { role: 'user', content: refs.map(attachment => ({ type: 'image', attachment })) },
+    ], attachments, signal)
+    signal.throwIfAborted()
+    // The encoder reads each distinct image once. The wire repeats its padded
+    // base64 payload for every occurrence, including duplicates.
+    let bytes = 0
+    for (const ref of refs) {
+      const version = versions.get(ref.attachmentId)
+      if (!version || !(version.data instanceof Uint8Array) || version.data.byteLength === 0 || version.bytes !== version.data.byteLength) {
+        throw new Error('dsh-magpie-connect: cannot verify encoded image size')
+      }
+      checkImageLimit(version.bytes, requestImageTarget(ref).maxImageBytes, 'encoded bytes per image')
+      bytes += 4 * Math.ceil(version.bytes / 3)
+    }
+    checkImageLimit(bytes, MAX_BATCH_BASE64_BYTES, 'base64 bytes')
   }
 
   /**

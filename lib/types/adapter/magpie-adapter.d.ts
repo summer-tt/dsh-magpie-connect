@@ -1,13 +1,13 @@
 import { ModelCatalog, type EndpointApi } from './catalog.ts';
 import { type HarnessChunk, type PiEvent } from './events.ts';
-import { type AttachmentStore, type HarnessGenerateOptions } from './messages.ts';
+import { type AttachmentStore, type HarnessGenerateOptions, type ImageAttachmentRef } from './messages.ts';
 /**
  * Magpie gateway adapter: registers as a DSH LlmAdapter and streams
  * directly from the configured API root (e.g. `…/v1`) — chat completions for most models plus the
  * Responses API for responses-only models (Muse Spark / Codex / Grok lanes).
  *
  * Adapter contract: dsh-llm LlmAdapter (providerInfo/providerRetryPolicy/
- * imageRequestPricing/listModels/resolveModel/prepareCall/stream) —
+ * imageRequestPricing/imageRequestTarget/assertImageBatch/listModels/resolveModel/prepareCall/stream) —
  * structural, no host import.
  *
  * Images resolve through the harness attachment service; thinking levels come
@@ -146,6 +146,15 @@ export declare class MagpieAdapter {
      * base-class default we declare no per-route pricing.
      */
     imageRequestPricing(_provider: string, _model: string): undefined;
+    imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): {
+        width: number;
+        height: number;
+        maxBytes: number;
+        maxImageBytes: number;
+        imageTargetBytes: number;
+    };
+    /** Check just the submitted images, without opening a gateway request or touching session controls. */
+    assertImageBatch(provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal): Promise<void>;
     /** Advisory catalog for the DSH model picker (deduped; dsh-llm rejects duplicates). */
     listModels(provider: string): Array<{
         provider: string;

@@ -62,6 +62,7 @@ type TextBlock = { type: 'text'; text: string }
  * host version; the fields mirror `@deepseek-ai/dsh-tools`'s contract.
  */
 export interface DshToolDefinition {
+  host: 'independent'
   name: string
   description: string
   parameters: Record<string, unknown>
@@ -125,6 +126,7 @@ export function directToolDefinition(tool: RawMcpTool, options: HubToolOptions):
     name: publicToolName(tool.name),
     description: tool.description ?? `Magpie tool ${tool.name}`,
     parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+    host: 'independent',
     timeoutMs: options.toolCallTimeoutMs,
     output: textOutput(),
     execute: (args, exec) => runHubTool(options, tool.name, args, exec),
@@ -236,6 +238,7 @@ export function findToolsDefinition(options: HubToolOptions, tools: readonly Raw
       },
       additionalProperties: false,
     },
+    host: 'independent',
     timeoutMs: options.toolCallTimeoutMs,
     output: textOutput(),
     execute: (args, exec) => runHubTool(options, HUB_FIND_TOOL, args, exec),
@@ -258,6 +261,7 @@ export function callToolDefinition(options: HubToolOptions): DshToolDefinition {
       required: ['name'],
       additionalProperties: false,
     },
+    host: 'independent',
     timeoutMs: options.toolCallTimeoutMs,
     output: textOutput(),
     execute: (args, exec) => runHubTool(options, HUB_CALL_TOOL, args, exec),

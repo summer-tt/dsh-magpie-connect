@@ -133,7 +133,7 @@ test('Cordis draft service seeds the first prepared request and bound Session vi
   type Host = {
     provide(name: string, value: unknown): void
     plugin(plugin: { inject: readonly string[]; apply: typeof apply }, config: DshMagpieConnectConfig): PromiseLike<Fiber>
-    root: { reflect: { get(name: string): MagpieDraftModelControls | undefined } }
+    get(name: string): MagpieDraftModelControls | undefined
     emit(name: string, payload: unknown): void
   }
   let cordisPath: string
@@ -179,7 +179,7 @@ test('Cordis draft service seeds the first prepared request and bound Session vi
   const plugin = { inject, apply }
   let fiber = await host.plugin(plugin, config)
   t.after(async () => { await fiber.dispose() })
-  const getService = () => host.root.reflect.get(MAGPIE_DRAFT_MODEL_CONTROLS)
+  const getService = () => host.get(MAGPIE_DRAFT_MODEL_CONTROLS)
   const service = getService()
   assert.ok(service)
   assert.ok(adapter)

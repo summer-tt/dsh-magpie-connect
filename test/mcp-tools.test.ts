@@ -99,6 +99,7 @@ test('find/call definitions carry the proxy schemas; direct carries the hub sche
   assert.deepEqual((call.parameters as { required: string[] }).required, ['name'])
 
   const direct = directToolDefinition({ name: 'x__y', inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }, hubOptions)
+  for (const tool of [find, call, direct]) assert.equal(tool.host, 'independent')
   assert.equal(direct.name, `${MCP_TOOL_PREFIX}x__y`)
   assert.deepEqual((direct.parameters as { properties: Record<string, unknown> }).properties, { q: { type: 'string' } })
 })
