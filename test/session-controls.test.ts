@@ -328,6 +328,24 @@ for (const resident of [true, false]) {
   })
 }
 
+test('side follows the pending model selection while a subagent still follows the active request', async (t) => {
+  const f = fixture(statePath(t))
+  const parent = stubAgent('parent')
+  add(f, parent)
+  add(f, stubAgent('recent'))
+  for (const [id, speed, window] of [['parent', 'standard', 872_000], ['recent', 'fast', 272_000]] as const) {
+    assert.equal((await send(f, postRequest(id, 'speed', speed))).status, 200)
+    assert.equal((await send(f, postRequest(id, 'contextWindow', window))).status, 200)
+  }
+  parent.status = 'running'
+  parent.active = astra
+  parent.selected = sol
+  add(f, stubAgent('side', sol, parent.id, 'side'))
+  add(f, stubAgent('subagent', sol, parent.id))
+  assert.deepEqual(selection(f, 'side'), { speed: 'standard', contextWindow: 872_000 })
+  assert.deepEqual(selection(f, 'subagent'), { speed: 'fast', contextWindow: 272_000 })
+})
+
 test('a nonresident parent without a matching snapshot leaves side sessions on recent defaults without seeding the parent', async (t) => {
   const path = statePath(t)
   const f = fixture(path)

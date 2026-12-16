@@ -661,7 +661,8 @@ export class SessionControls {
       let inherited: SessionControlsSelection | undefined
       if (parentSession && (origin === 'subagent' || origin === 'side')) {
         const parent = this.#options.agents()?.get(parentSession)
-        if (parent && sameRoute(route, this.#actualSelection(parent))) {
+        // A side fork includes pending model selections. A subagent belongs to the active step.
+        if (parent && sameRoute(route, origin === 'side' ? parent.model.current() : this.#actualSelection(parent))) {
           inherited = store.snapshot(parent.id, route)
         } else if (!parent && origin === 'side') {
           // Side conversations can fork stored history without resuming the parent.
