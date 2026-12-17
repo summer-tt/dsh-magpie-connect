@@ -120,7 +120,15 @@ export declare function displayNameFor(raw: Record<string, unknown>): string;
 export declare function decodeModel(raw: unknown): MagpieModelEntry | undefined;
 /** Decode the full gateway `/v1/models` payload into entries keyed by id. */
 export declare function decodeMagpieModels(data: unknown): Map<string, MagpieModelEntry>;
-/** The exported snapshot, with each label derived by the one display-name rule. */
+/**
+ * Compile-time static snapshot (observed 2026-10-02, 22 models): last-resort
+ * bootstrap while the gateway is unreachable. Refreshed by hand when the
+ * gateway catalog changes shape; live data always wins when reachable.
+ *
+ * These rows have no `magpie_label`, so their group comes from the id prefix
+ * and their curated model name is retained. Live data still uses the same
+ * `displayNameFor` rule.
+ */
 export declare const staticMagpieModels: MagpieModelEntry[];
 export interface CatalogSnapshot {
     status: 'pending' | 'ready' | 'stale' | 'error';
@@ -170,23 +178,10 @@ export declare class ModelCatalog {
     refreshOnce(): Promise<void>;
     /** Whether a gateway API root is configured (empty baseUrl = not configured). */
     get configured(): boolean;
-    /**
-     * Adopt a directory the settings page just read from the gateway.
-     *
-     * The fetch dialog asks the endpoint the form shows and gets the freshest
-     * answer the session will see; the background refresh loop may be minutes
-     * behind, or silently failing on a 401. Without this, a model the gateway has
-     * dropped stays in the local directory — and therefore in the picker and the
-     * settings list — until the next *successful* refresh, which may never come.
-     *
-     * Whole-set replacement, never a merge: the reply is the gateway's entire
-     * catalog, so anything it no longer lists is gone. Empty input is refused
-     * rather than treated as "nothing served", because a bad endpoint or a
-     * transient failure must not blank the picker.
-     * @param entries - the decoded gateway directory just fetched.
-     * @returns whether the directory was adopted.
-     */
+    /** Direct replacement supersedes any reads already in flight. */
     adoptDirectory(entries: Map<string, MagpieModelEntry>): boolean;
+    /** A preview stays a preview even if its credentials are saved during the fetch. */
+    discover(baseUrl: string, apiKey: string): Promise<Map<string, MagpieModelEntry>>;
     refreshModels(): Promise<void>;
     getEntry(model: string): MagpieModelEntry | undefined;
     /**
@@ -207,6 +202,8 @@ export declare class ModelCatalog {
      */
     sourceFor(model: string): 'gateway' | 'static' | 'none';
     isEnabled(model: string): boolean;
+    /** A running edit cannot await model validation. Only the current live catalog can authorize it. */
+    canEditRunning(model: string): boolean;
     /** A cache can establish availability, but only a live directory can establish absence. */
     draftRouteStatus(model: string): 'available' | 'unavailable' | 'pending';
     /**

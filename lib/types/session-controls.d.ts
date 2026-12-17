@@ -160,7 +160,6 @@ interface SessionControlsOptions {
     requestMarker?: () => AgentLoopRequestMarker | undefined;
     tokenMeter?: () => SessionControlsTokenMeter | undefined;
     validateSelection?: (selection: SessionModelSelection, signal: AbortSignal) => Promise<unknown>;
-    saveDefaultSelection?: (selection: SessionModelSelection) => Promise<void> | undefined;
     warn: (error: unknown) => void;
 }
 export declare class SessionControls {

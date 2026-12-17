@@ -95,7 +95,7 @@ export interface DshMagpieConnectConfig {
     sessionSpeedEnabled?: boolean;
     /** Enable per-session context budgets on supported routes. Defaults to true. */
     sessionContextWindowEnabled?: boolean;
-    /** Exact provider/model capabilities. An explicit list replaces the built-in routes. */
+    /** Exact provider/model controls. Omitted routes inherit catalog efforts only. */
     sessionControlRoutes?: readonly SessionControlRoute[];
 }
 export declare function isSessionControlSpeed(value: unknown): value is SessionControlSpeed;
