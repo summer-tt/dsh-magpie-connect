@@ -351,7 +351,9 @@ export class ModelCatalog {
    */
   #enabled: Set<string> | null = null
   #updatedAt = 0
-  #endpointRevision = 0
+  // Background refresh and discovery with the saved credentials share one order.
+  #readRevision = 0
+  #cacheWrite = Promise.resolve()
   #liveDirectory = false
   #lastError = ''
   #refreshSeconds: number
@@ -407,6 +409,7 @@ export class ModelCatalog {
 
   stop(): void {
     this.#stopped = true
+    this.#readRevision++
     if (this.#timer) {
       clearInterval(this.#timer)
       this.#timer = null
@@ -415,6 +418,7 @@ export class ModelCatalog {
 
   async refreshOnce(): Promise<void> {
     await this.refreshModels()
+    if (this.#stopped) return
     if (this.#onRefresh) {
       try {
         this.#onRefresh(this.snapshot(), this.#lastError)
@@ -473,71 +477,71 @@ export class ModelCatalog {
     return this.#baseUrl !== ''
   }
 
-  /**
-   * Auth header for every catalog fetch. The gateway guards `GET /models` with
-   * the same Bearer key as inference, so omitting it is answered 401 — which
-   * the refresh loop then reports as a "catalog issue" while the picker keeps
-   * serving whatever it already had.
-   */
-  #authHeaders(): Record<string, string> {
-    return this.#apiKey === '' ? {} : { authorization: `Bearer ${this.#apiKey}` }
-  }
-
-  /**
-   * Adopt a directory the settings page just read from the gateway.
-   *
-   * The fetch dialog asks the endpoint the form shows and gets the freshest
-   * answer the session will see; the background refresh loop may be minutes
-   * behind, or silently failing on a 401. Without this, a model the gateway has
-   * dropped stays in the local directory — and therefore in the picker and the
-   * settings list — until the next *successful* refresh, which may never come.
-   *
-   * Whole-set replacement, never a merge: the reply is the gateway's entire
-   * catalog, so anything it no longer lists is gone. Empty input is refused
-   * rather than treated as "nothing served", because a bad endpoint or a
-   * transient failure must not blank the picker.
-   * @param entries - the decoded gateway directory just fetched.
-   * @returns whether the directory was adopted.
-   */
+  /** Direct replacement supersedes any reads already in flight. */
   adoptDirectory(entries: Map<string, MagpieModelEntry>): boolean {
-    if (entries.size === 0) return false
-    this.#entries = new Map(entries)
-    this.#updatedAt = this.#now()
-    this.#liveDirectory = true
-    this.#lastError = ''
-    if (this.#cachePath) void saveModelsCache(this.#cachePath, entries, this.#now()).catch(() => {})
+    if (this.#stopped || entries.size === 0) return false
+    this.#readRevision++
+    this.#replaceDirectory(entries)
     this.#announce()
     return true
   }
 
+  #replaceDirectory(entries: Map<string, MagpieModelEntry>): void {
+    this.#entries = new Map(entries)
+    this.#updatedAt = this.#now()
+    this.#liveDirectory = true
+    this.#lastError = ''
+    const path = this.#cachePath
+    if (path) {
+      // Atomic renames alone do not order writes from successive accepted reads.
+      const snapshot = this.#entries
+      const updatedAt = this.#updatedAt
+      this.#cacheWrite = this.#cacheWrite.then(() => saveModelsCache(path, snapshot, updatedAt)).catch(() => {})
+    }
+  }
+
+  /** A preview stays a preview even if its credentials are saved during the fetch. */
+  discover(baseUrl: string, apiKey: string): Promise<Map<string, MagpieModelEntry>> {
+    return this.#readDirectory(baseUrl.replace(/\/+$/, ''), apiKey, 'discover')
+  }
+
   async refreshModels(): Promise<void> {
+    if (this.#stopped) return
     if (!this.configured) {
       this.#lastError = 'magpie gateway API URL or key is not configured — set both on the Magpie settings page'
       return
     }
-    const revision = this.#endpointRevision
+    // Background failures are reported through lastError. The dialog also needs the exception.
+    await this.#readDirectory(this.#baseUrl, this.#apiKey, 'refresh').catch(() => {})
+  }
+
+  async #readDirectory(baseUrl: string, apiKey: string, source: 'refresh' | 'discover'): Promise<Map<string, MagpieModelEntry>> {
+    if (this.#stopped) throw new Error('Model catalog has stopped')
+    const active = this.configured && baseUrl === this.#baseUrl && apiKey === this.#apiKey
+    const revision = active ? ++this.#readRevision : undefined
+    const headers = apiKey === '' ? undefined : { authorization: `Bearer ${apiKey}` }
+    let entries: Map<string, MagpieModelEntry>
     try {
-      const entries = await fetchMagpieModels(this.#baseUrl, this.#fetch, { headers: this.#authHeaders() })
-      if (revision !== this.#endpointRevision) return
-      this.#entries = entries
-      this.#updatedAt = this.#now()
-      this.#liveDirectory = true
-      this.#lastError = ''
-      if (this.#cachePath) await saveModelsCache(this.#cachePath, entries, this.#now()).catch(() => {})
+      entries = await fetchMagpieModels(baseUrl, this.#fetch, { headers })
     } catch (err) {
-      if (revision !== this.#endpointRevision) return
-      // Network failure with a cached copy is not fatal: load the cache.
-      if (this.#cachePath && this.#entries.size === 0) {
+      if (revision !== this.#readRevision) throw err
+      this.#liveDirectory = false
+      this.#lastError = err instanceof Error ? err.message : String(err)
+      if (source === 'refresh' && this.#cachePath && this.#entries.size === 0) {
         const cached = await loadModelsCache(this.#cachePath).catch(() => null)
-        if (revision !== this.#endpointRevision) return
-        if (cached && cached.size > 0) {
+        if (revision === this.#readRevision && cached && cached.size > 0) {
           this.#entries = cached
           this.#updatedAt = this.#updatedAt === 0 ? this.#now() : this.#updatedAt
-          return
         }
       }
-      this.#lastError = err instanceof Error ? err.message : String(err)
+      throw err
     }
+    if (revision === this.#readRevision) {
+      this.#replaceDirectory(entries)
+      if (source === 'discover') this.#announce()
+      else await this.#cacheWrite
+    }
+    return entries
   }
 
   getEntry(model: string): MagpieModelEntry | undefined {
@@ -626,7 +630,7 @@ export class ModelCatalog {
     const rootChanged = root !== this.#baseUrl
     this.#baseUrl = root
     this.#apiKey = key
-    this.#endpointRevision++
+    this.#readRevision++
     this.#liveDirectory = false
     if (rootChanged) {
       // Drop entries from the previous root: the picker must not serve a

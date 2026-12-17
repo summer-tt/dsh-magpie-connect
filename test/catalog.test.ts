@@ -330,6 +330,121 @@ test('running edits require a fresh live directory for the current endpoint, cre
   assert.equal(catalog.canEditRunning('other'), false)
 })
 
+function controlledDirectory(cachePath?: string) {
+  const baseUrl = 'https://gateway.test/v1'
+  const apiKey = 'saved'
+  const replies: Array<(response: Response) => void> = []
+  const catalog = new ModelCatalog({ baseUrl, apiKey, cachePath,
+    fetchImpl: () => new Promise<Response>((resolve) => replies.push(resolve)),
+  })
+  function read(source: 'refresh' | 'discover', key = apiKey) {
+    const result = source === 'refresh' ? catalog.refreshModels() : catalog.discover(baseUrl, key)
+    const reply = replies.shift()!
+    return (id: string | 401) => {
+      reply(id === 401 ? new Response(null, { status: 401 }) : Response.json({ data: [{ id }] }))
+      return source === 'discover' && id === 401 ? assert.rejects(result, /HTTP 401/) : result
+    }
+  }
+  return { catalog, baseUrl, apiKey, read }
+}
+
+for (const first of ['refresh', 'discover'] as const) {
+  for (const second of ['refresh', 'discover'] as const) {
+    test(`${first} cannot override a later ${second} with the same credentials`, async () => {
+      const { catalog, read } = controlledDirectory()
+      await read('refresh')('old')
+      const stale = read(first)
+      await read(second)('new')
+      await stale('old')
+      assert.deepEqual(catalog.list(), ['new'])
+      assert.equal(catalog.canEditRunning('old'), false)
+      assert.equal(catalog.canEditRunning('new'), true)
+
+      const lateSuccess = read(first)
+      await read(second)(401)
+      await lateSuccess('old')
+      assert.deepEqual(catalog.list(), ['new'])
+      assert.match(catalog.lastError, /HTTP 401/)
+      assert.equal(catalog.canEditRunning('new'), false)
+      assert.equal(catalog.canEditRunning('old'), false)
+
+      const lateFailure = read(first)
+      await read(second)('restored')
+      await lateFailure(401)
+      assert.equal(catalog.lastError, '')
+      assert.equal(catalog.canEditRunning('restored'), true)
+    })
+  }
+}
+
+test('only the newest started read may publish, including while its response is pending', async () => {
+  const { catalog, read } = controlledDirectory()
+  const first = read('discover')
+  const second = read('refresh')
+  await first('obsolete')
+  assert.equal(catalog.getEntry('obsolete'), undefined)
+  await second('current')
+  assert.equal(catalog.canEditRunning('current'), true)
+})
+
+test('preview credentials cannot supersede a refresh or become authoritative when saved mid-request', async () => {
+  const { catalog, baseUrl, read } = controlledDirectory()
+  const refresh = read('refresh')
+  const preview = read('discover', 'typed')
+  await refresh('active')
+  await read('discover', 'typed')(401)
+  assert.equal(catalog.canEditRunning('active'), true)
+  catalog.setEndpoint(baseUrl, 'typed')
+  await preview('preview')
+  assert.equal(catalog.getEntry('preview'), undefined)
+  assert.equal(catalog.canEditRunning('active'), false)
+  await read('refresh')('saved')
+  assert.equal(catalog.canEditRunning('saved'), true)
+})
+
+test('switching away and back or stopping invalidates outstanding directory reads', async () => {
+  const { catalog, baseUrl, apiKey, read } = controlledDirectory()
+  const stale = read('discover')
+  catalog.setEndpoint(baseUrl, 'another-key')
+  catalog.setEndpoint(baseUrl, apiKey)
+  await stale('obsolete')
+  assert.equal(catalog.getEntry('obsolete'), undefined)
+  const refresh = read('refresh')
+  catalog.setEndpoint('https://other.test/v1', apiKey)
+  catalog.setEndpoint(baseUrl, apiKey)
+  await refresh(401)
+  assert.equal(catalog.lastError, '')
+  await read('refresh')('active')
+  const stopped = read('discover')
+  catalog.stop()
+  await stopped('obsolete')
+  assert.deepEqual(catalog.list(), ['active'])
+  assert.equal(catalog.canEditRunning('active'), false)
+  await assert.rejects(catalog.discover(baseUrl, apiKey), /stopped/)
+})
+
+test('a cache fallback started before a newer live read cannot replace the live directory', async (t) => {
+  const { mkdtemp, writeFile, readFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'magpie-cache-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const cachePath = join(dir, 'models.json')
+  await writeFile(cachePath, JSON.stringify({ updatedAt: Date.now(), entries: [{ id: 'cached' }] }))
+  const { catalog, read } = controlledDirectory(cachePath)
+  const failed = read('refresh')(401)
+  // Let the failed fetch begin its asynchronous fallback before resolving the new read.
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.match(catalog.lastError, /HTTP 401/)
+  await read('refresh')('live')
+  await failed
+  assert.deepEqual(catalog.list(), ['live'])
+  assert.equal(catalog.lastError, '')
+  assert.equal(catalog.canEditRunning('live'), true)
+  assert.equal(catalog.canEditRunning('cached'), false)
+  assert.equal(JSON.parse(await readFile(cachePath, 'utf8')).entries[0].id, 'live')
+})
+
 test('a legacy on-disk cache keeps its ids but shows bare-id labels', async () => {
   const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')

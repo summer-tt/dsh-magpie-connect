@@ -605,14 +605,7 @@ async function handleDiscoverPost(backendOrThrow: ResolveBackend, request: Reque
     const backend = backendOrThrow()
     const body = (await readRouteBody(request)) as { baseUrl?: unknown; apiKey?: unknown }
     const { origin, key } = probeTarget(backend, body)
-    const models = await fetchMagpieModels(origin, fetch, { headers: { authorization: `Bearer ${key}` } })
-    // The reply is the gateway's whole catalog as of now, so the local
-    // directory adopts it wholesale. Without this, a model the gateway dropped
-    // lingers in the list (and the picker) until a *successful* background
-    // refresh — which on a key-guarded gateway may never come. That is how a
-    // model already gone from the dialog kept showing in the settings list.
-    // A preview using unsaved credentials must not authorize edits on the active gateway.
-    if (backend.catalog.baseUrl === origin && backend.catalog.apiKey === key) backend.catalog.adoptDirectory(models)
+    const models = await backend.catalog.discover(origin, key)
     const candidates = [...models.entries()]
       .map(([id, entry]) => toRow(id, entry))
       .sort(compareModelRows)
