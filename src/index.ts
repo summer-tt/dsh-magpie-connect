@@ -611,7 +611,8 @@ async function handleDiscoverPost(backendOrThrow: ResolveBackend, request: Reque
     // lingers in the list (and the picker) until a *successful* background
     // refresh — which on a key-guarded gateway may never come. That is how a
     // model already gone from the dialog kept showing in the settings list.
-    backend.catalog.adoptDirectory(models)
+    // A preview using unsaved credentials must not authorize edits on the active gateway.
+    if (backend.catalog.baseUrl === origin && backend.catalog.apiKey === key) backend.catalog.adoptDirectory(models)
     const candidates = [...models.entries()]
       .map(([id, entry]) => toRow(id, entry))
       .sort(compareModelRows)
@@ -1440,7 +1441,7 @@ export function apply(
     store: controlsStore.store,
     agents,
     catalogEfforts: (model) => catalog.reasoningFor(model)?.efforts.map(({ id }) => id) ?? [],
-    ...(ctx.on && { catalogHasModel: (model: string) => catalog.list().includes(model) }),
+    ...(ctx.on && { catalogHasModel: (model: string) => draftSettingsReady && catalog.canEditRunning(model) }),
     draftCatalogStatus: (model) => draftSettingsReady ? catalog.draftRouteStatus(model) : 'pending',
     requestMarker: () => requestMarker,
     tokenMeter: () => ctx.get?.('tokenMeter') as SessionControlsTokenMeter | undefined,
@@ -1453,10 +1454,6 @@ export function apply(
         throw new Error('Select an available model before changing its reasoning effort')
       }
     } }),
-    saveDefaultSelection: (selection) => {
-      const service = ctx.get?.('agentDefaultModel') as { saveSelection(selection: SessionModelSelection): Promise<void> } | undefined
-      return service?.saveSelection(selection)
-    },
     warn: (error) => logger.warn('dsh-magpie-connect: session controls operation failed', error),
   })
   /**

@@ -17,17 +17,35 @@
 - **MCP 服务接入（可选，默认关闭）** — 在设置页勾选后，把 Magpie 的 MCP Hub（`/mcp/magpie/hub`：网页搜索、浏览器、图像等工具，以及资源库中勾选的服务）接入 DSH，作为 `mcp__magpie__<tool>` 原生工具供模型调用。**默认不启动**：只有勾选并保存后才会建立连接，复用上方已保存的地址与 Key，取消勾选即时注销；卡片与网页搜索、界面增强一样可收缩/展开。
 - **路由浮窗** — 输入框右侧的 Magpie 图标，桌面悬停（手机端点按）即显示网关路由的压缩视图：当前会话最近一次请求走了哪条路由、命中/避开了哪些账号/模型及耗时；无会话时回退显示整份 trace 里最新的一条路由。数据由插件在 Host 侧用已保存的 Key 读取（`/api/magpie-trace`，聚合网关的 `/v1/magpie/quotas`、`/v1/magpie/concurrency`、`/v1/magpie/route` 与 Web 的 `/api/gateway/trace`），浏览器不接触 Key；账号持有人只以首字符形式出现在页面上。
 
-## T3 会话速度与上下文窗口
+## T3 会话推理等级、速度与上下文窗口
 
-配合支持会话滑杆的 T3 Model Picker，可在 Magpie 上调整速度与上下文窗口。`codex/gpt-6.3-astra` 支持 Standard 和 Fast。`codex/gpt-6.2-sol`、`codex/gpt-6.2-astra` 和对应的 `group/` 路由还支持 Ultrafast。这些路由都提供 272K、500K、872K 三个本地窗口。基础路由首次使用时默认为 Fast 和 500K。
+网关目录公布了推理档位时，支持运行中编辑的 T3 Model Picker 可以在普通会话执行期间调整推理等级或恢复模型默认值。模型无需配置速度或上下文窗口。无论会话空闲还是运行中，调整和重置推理等级都只影响当前会话，DSH 的全局默认模型与推理等级保持不变。可续聊子 Agent 的推理等级由 DSH 子 Agent 服务管理。
 
-带窗口和速度后缀的 Group 路由从其名称所示的档位开始，例如 `group/gpt-6.2-sol-500k-ultrafast` 初始为 Ultrafast 和 500K。只带窗口后缀的 Group 路由初始显示 Standard。
+速度和上下文窗口由 Magpie Connect 的 Cordis 配置 `sessionControlRoutes` 逐个模型指定。**升级时请将需要保留的档位写入配置。** 省略清单或设为 `[]` 时，所有模型都沿用网关速度策略和模型目录的窗口。插件不再内置特定模型的档位或根据模型名称的后缀推断默认值。
+
+下面的配置为两个模型设置不同的速度档位，并仅为第一个模型开启窗口选择。
+
+```yaml
+providerId: magpie
+sessionControlRoutes:
+  - provider: magpie
+    model: codex/gpt-6.2-sol
+    speed: { options: [standard, fast, ultrafast], default: fast }
+    contextWindow: { options: [272000, 500000, 872000], default: 500000 }
+  - provider: magpie
+    model: codex/gpt-6.3-astra
+    speed: { options: [standard, fast], default: fast }
+```
+
+- `provider` 应与插件的 `providerId` 一致。`model` 按完整模型 ID 精确匹配。每个组合只能出现一次，带后缀的 Group 模型需要单独列出。
+- `speed`、`contextWindow` 可以分别省略。`options` 至少提供一个不重复的值，`default` 必须在其中。单个值表示固定档位。窗口使用正整数 token 数。重载配置后，已保存的速度或窗口档位失效时使用新的默认值。
+- 省略 `efforts` 时允许模型目录公布的全部推理档位。可选的 `efforts: [low, high]` 只保留与目录重合的档位。交集为空时不能调整推理等级，也不能重置。速度和窗口仍按各自的配置生效。
 
 支持草稿设置的 T3 Model Picker 可以在新会话发出第一条消息前调整速度、推理等级和上下文窗口，首轮请求会采用已选设置。普通新会话未在草稿中调整的速度和窗口沿用同一 provider 和完整模型 ID 最近一次手动选择，现有会话恢复自己的设置。Group 仍由网关按该组的配置路由，实际服务速度也受组成员配置和上游能力影响。
 
 侧边会话和子 Agent（含 `subagent_fork`）使用与父会话相同的 provider 和完整模型 ID 时，创建时复制一次父会话的速度和上下文窗口。之后可以分别调整，互不影响。即使主会话已退出内存，侧边会话也可以沿用主会话为该模型保存的设置。
 
-在插件的 Cordis `config` 中可以独立关闭两项功能。例如以下配置仅关闭速度控制：
+在同一个 `config` 中可以对全部模型独立关闭两项功能。下面的示例仅关闭速度控制。
 
 ```yaml
 sessionSpeedEnabled: false
@@ -36,24 +54,13 @@ sessionContextWindowEnabled: true
 
 两个开关默认都为 `true`。关闭速度控制后，普通请求沿用网关默认策略。开启时，Standard 省略 `service_tier`，Fast 请求 `priority`，Ultrafast 请求 `ultrafast`。关闭上下文控制后，DSH 恢复使用网关模型目录的窗口和相应的默认输出上限。滑杆上的 872K 是 DSH 的本地预算，上游实际接受的长度取决于路由。两项设置均不改变请求模型 ID。
 
-配合 T3 Model Picker `1.1.3-session-controls.3`，收起菜单时一并提交修改过的推理等级、速度和窗口，按 Escape 放弃本次编辑。支持运行中编辑的会话会在后续模型请求采用新设置，已发出的请求及其普通重试沿用原 step 的设置。关闭速度或窗口功能后，T3 会隐藏相应的滑杆和输入框状态。旧版 T3 仍在会话空闲时保存设置。
+支持批量保存的 T3 Model Picker 会在收起菜单时一并提交修改过的推理等级、速度和窗口，按 Escape 放弃本次编辑。后续模型请求采用新设置，已发出的请求及其普通重试沿用原 step 的设置。旧版 T3 仍在会话空闲时保存设置。
+
+运行中保存要求 Host 持有当前网关最近 10 分钟内成功获取的目录，且最近一次刷新没有失败，模型仍在目录中并已启用。磁盘缓存和内置快照可以供选择器展示模型。只有在线目录通过检查后，Host 才允许在执行期间保存设置。
 
 运行中缩小窗口时，当前窗口保持生效，直到 Host 确认下一次模型请求的输入和输出预算适合新窗口。DSH 可以先尝试自动压缩。如果无法确认预算或新窗口装不下请求，T3 显示 DSH 通知，Host 保留原窗口并应用同批提交的速度和推理等级。若原窗口也装不下请求，Host 会在发送前终止该请求。通过检查的新窗口只更新当前会话，新会话仍沿用最近一次直接保存的窗口。
 
 Host 的 `/api/magpie-session-controls` 仅供 owner 使用。支持运行中编辑时，GET 和保存回执提供 `runningEdits: true`，提交批次时需传 `allowRunning: true` 和最新的 `expectedRevision`。`contextWindow.value` 始终表示已生效的窗口。`pendingWindow` 提供候选的 `id` 和 `target`，`windowWarning` 提供被拒候选的 `id`、`target`、`retained` 和 `reason`。警告原因包括 `unavailable`、`measurement-failed` 和 `over-budget`。
-
-`sessionControlRoutes` 可替换内置路由清单。每项按完整 `provider` 和 `model` 匹配。自定义路由示例：
-
-```yaml
-sessionControlRoutes:
-  - provider: magpie
-    model: codex/gpt-6.2-sol
-    speed: { options: [standard, fast, ultrafast], default: fast }
-    contextWindow: { options: [272000, 500000, 872000], default: 500000 }
-    efforts: [low, medium, high]
-```
-
-如要同时启用 Astra，请为对应的完整模型 ID 增加一项。`magpie` 下的 `codex/gpt-6.3-astra` 会忽略自定义速度列表中的 `ultrafast`。如果只配置了这一档，速度控制会隐藏。省略 `efforts` 时使用目录公布的推理档位。
 
 ## 安装
 
@@ -88,7 +95,7 @@ dsh plugin --profile web add git+https://github.com/summer-tt/dsh-magpie-connect
 
 模型列表是**白名单**：列表里有什么，选择器就提供什么。不想要的模型点行末「删除」即可移除；想加回来或加入网关新上架的模型，再到弹窗里勾选并应用。删除和增删都**自动保存**，不用点任何按钮。「恢复默认模型」会清空列表，回到「直接使用网关完整目录」（注意：列表为空 `[]` 表示一个模型都不提供，和「继承网关目录」不同）。
 
-「获取可用模型」会同步本地目录：网关已下架的模型会随之消失；读取失败时保留本地缓存，不会误清空。行末的 `内置快照` 标签表示这条来自插件的兜底快照，不是网关当前列表。
+使用当前保存的网关地址和凭据“获取可用模型”会同步本地目录，网关已下架的模型会随之消失。读取失败时保留本地缓存。使用尚未保存的地址或凭据时，结果仅供预览。行末的“内置快照”标签表示这条记录来自插件随附的离线目录。
 
 ### 第三步：切换网页搜索到 Magpie（可选）
 
@@ -196,6 +203,9 @@ Magpie 网关把资源库里的 MCP 服务聚合成一个 MCP 服务器。在 **
 | --- | --- | --- |
 | `providerId` | `dsh-magpie-connect` | 注册到 DSH 的 provider 名称。 |
 | `displayName` | `Magpie` | 模型选择器里的分组名。 |
+| `sessionControlRoutes` | `[]` | 按 provider 和完整模型 ID 指定窗口、速度和可选的推理等级限制。 |
+| `sessionSpeedEnabled` | `true` | 开启已配置的速度控制。 |
+| `sessionContextWindowEnabled` | `true` | 开启已配置的上下文窗口控制。 |
 | `baseUrl` | `http://127.0.0.1:3425/v1` | 带版本号的 API 地址。 |
 | `apiKey` | `''`（未配置） | 网关凭据。必填，即使网关不校验——地址有默认值，Key 没有。 |
 | `dataDir` | `$DSH_HOME/storages/magpie-connect` | 状态目录（状态快照、设置文件、模型缓存）。默认 `~/.dsh/storages/magpie-connect`；显式指定后不会读写旧目录。 |
@@ -226,8 +236,8 @@ MagpieAdapter（注册为 DSH 的 LlmAdapter）
 http://127.0.0.1:3425/v1  ← 按目录的 native_endpoints 与 magpie_prefers 选 chat/completions 或 responses
 ```
 
-- **模型目录** — 全量接入网关 `GET {baseUrl}/models`，不做付费过滤；磁盘缓存加编译期
-  静态快照兜底，网关宕机时选择器仍可用。暴露集合一旦变化（隐藏/显示、换网关地址、
+- **模型目录** — 全量接入网关 `GET {baseUrl}/models`，不做付费过滤。网关不可用时，选择器仍可使用磁盘缓存和打包时嵌入的
+  [离线模型快照](src/adapter/static-models.json)。暴露集合一旦变化（隐藏/显示、换网关地址、
   刷新后模型增删、某个模型换了协议），会发出 `llm/adapters-updated` 让浏览器重读缓存——否则选择器会
   一直显示旧列表直到下次重启。
 - **请求协议** — 插件只会说 Chat Completions 和 Responses 两种协议，按目录为每个模型

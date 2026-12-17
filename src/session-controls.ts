@@ -431,7 +431,6 @@ interface SessionControlsOptions {
   requestMarker?: () => AgentLoopRequestMarker | undefined
   tokenMeter?: () => SessionControlsTokenMeter | undefined
   validateSelection?: (selection: SessionModelSelection, signal: AbortSignal) => Promise<unknown>
-  saveDefaultSelection?: (selection: SessionModelSelection) => Promise<void> | undefined
   warn: (error: unknown) => void
 }
 
@@ -730,13 +729,9 @@ export class SessionControls {
     return this.#options.catalogEfforts(route.model).filter((effort) => efforts === undefined || efforts.includes(effort))
   }
 
-  #supportsBatch(agent: SessionControlsAgent, route: SessionControlRoute): boolean {
+  #supportsBatch(agent: SessionControlsAgent, route: SessionControlRoute, efforts: readonly string[]): boolean {
     return !!(agent.runMaintenance && agent.model.select && this.#options.validateSelection &&
-      (this.#enabled(route) || this.#efforts(route).length > 0))
-  }
-
-  #supportsRunningEdits(route: SessionControlRoute): boolean {
-    return this.#options.catalogHasModel !== undefined && this.#capabilities.has(routeKey(route))
+      (this.#enabled(route) || efforts.length > 0))
   }
 
   #allowsChoice(route: SessionControlRoute, field: string, value: unknown): boolean {
@@ -767,9 +762,10 @@ export class SessionControls {
 
   #view(agent: SessionControlsAgent, route: SessionControlRoute, selection?: SessionPreferences): SessionControlsView {
     const view: SessionControlsChoices = this.#choices(route, selection)
-    const efforts = view.efforts ?? this.#efforts(route)
-    if (!this.#supportsBatch(agent, route)) return view
-    const runningEdits = this.#supportsRunningEdits(route)
+    // An empty effort list explicitly denies effort edits. Reserve {} for foreign providers.
+    view.efforts ??= this.#efforts(route)
+    if (!this.#supportsBatch(agent, route, view.efforts)) return view
+    const runningEdits = this.#options.catalogHasModel?.(route.model) === true
     const retained = view.contextWindow?.value
     if (runningEdits && retained !== undefined) {
       const pending = selection?.pendingWindow
@@ -781,7 +777,7 @@ export class SessionControls {
     }
     const reasoningEffort = agent.model.current()?.reasoningEffort ?? null
     return {
-      ...view, batch: true, revision: revisionFor(agent, route, { ...view, efforts }, reasoningEffort, this.#generation),
+      ...view, batch: true, revision: revisionFor(agent, route, view, reasoningEffort, this.#generation),
       reasoningEffort, ...(runningEdits && { runningEdits: true }),
     }
   }
@@ -796,7 +792,8 @@ export class SessionControls {
 
   #change(agent: SessionControlsAgent, request: Change) {
     const route = this.#route(request)
-    if (!route || (request.batch && !this.#supportsBatch(agent, route))) {
+    const efforts = route && request.batch ? this.#efforts(route) : []
+    if (!route || (request.batch && !this.#supportsBatch(agent, route, efforts))) {
       throw new SessionControlsError(400, 'Session controls are unavailable for this model')
     }
     const patch: SessionControlsSelection = {}
@@ -818,7 +815,7 @@ export class SessionControls {
           if (agent.session.header.origin === 'subagent') {
             throw new SessionControlsError(409, 'The session is owned by subagent routing')
           }
-          if (!(value === null || typeof value === 'string' && this.#efforts(route).includes(value))) return valid(field)
+          if (!efforts.length || !(value === null || typeof value === 'string' && efforts.includes(value))) return valid(field)
           nextSelection = { provider: route.provider, model: route.model, ...(value !== null && { reasoningEffort: value }) }
           break
         default:
@@ -871,8 +868,7 @@ export class SessionControls {
     }
     const restore = window !== undefined || Object.keys(patch).length > 0
       ? this.#options.store.set(request.sessionId, route, patch, window) : undefined
-    // Let DSH deduplicate recorded selections. A matching current fallback
-    // still needs to be recorded when the caller requests it explicitly.
+    // Record only this session's selection, including an explicitly chosen fallback.
     if (select && nextSelection) {
       try {
         select(nextSelection)
@@ -900,12 +896,6 @@ export class SessionControls {
         if (errors.length > 1) throw new SessionControlsUncertainError(errors)
         throw error
       }
-      // Match native selectModel: default persistence is a background side effect.
-      try {
-        this.#options.saveDefaultSelection?.(nextSelection)?.catch((error) => this.#options.warn(error))
-      } catch (error) {
-        this.#options.warn(error)
-      }
     }
     revisionSeeds.delete(agent)
     const snapshot = this.#enabled(route) ? this.#options.store.peek(request.sessionId, route) : undefined
@@ -923,7 +913,7 @@ export class SessionControls {
         throw new SessionControlsError(409, 'The session or its controls changed')
       }
       const { route, patch, nextSelection } = this.#change(agent, request)
-      if (!this.#supportsRunningEdits(route)) throw new SessionControlsError(400, 'Running session controls are unavailable for this model')
+      if (!this.usesLocalCatalog) throw new SessionControlsError(400, 'Running session controls are unavailable for this model')
       if (!this.#options.catalogHasModel?.(route.model)) throw new SessionControlsError(400, 'Select an available model before changing session controls')
       return this.#commit(agent, request, route, patch, nextSelection, running)
     }

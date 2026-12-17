@@ -22,6 +22,14 @@ import {
 const sol = { provider: 'magpie', model: 'codex/gpt-6.2-sol' }
 const astra = { provider: 'magpie', model: 'codex/gpt-6.2-astra' }
 const other = { provider: 'magpie', model: 'codex/gpt-6.2-sol-fast' }
+const speedOptions = { options: ['standard', 'fast', 'ultrafast'], default: 'fast' } as const
+const windowOptions = { options: [272_000, 500_000, 872_000], default: 500_000 }
+const testRoutes = [
+  { ...sol, speed: speedOptions, contextWindow: windowOptions },
+  { ...astra, speed: { options: ['standard', 'fast'], default: 'fast' }, contextWindow: windowOptions },
+] as const
+const testConfig = { providerId: sol.provider, sessionControlRoutes: testRoutes }
+const catalogEfforts = ['low', 'medium', 'high']
 
 type Route = typeof sol
 
@@ -70,10 +78,10 @@ function fixture(path: string, config: DshMagpieConnectConfig = {}, agents = new
   const store = new SessionControlsStore(path)
   const warnings: unknown[] = []
   const controls = new SessionControls({
-    config: resolveConfig({ providerId: 'magpie', ...config }),
+    config: resolveConfig({ ...testConfig, ...config }),
     store,
     agents: () => agents,
-    catalogEfforts: () => ['low', 'medium', 'high'],
+    catalogEfforts: () => catalogEfforts,
     warn: (error) => warnings.push(error),
   })
   return { store, agents, controls, warnings }
@@ -106,12 +114,11 @@ function selection(f: ReturnType<typeof fixture>, sessionId: string, route: Rout
 
 const defaultChoice = { speed: 'fast', contextWindow: 500_000 }
 
-test('config enables the GPT-6.2 routes and validates custom options', () => {
+test('no routes are implicit and configured options require distinct values and a valid default', () => {
   const cfg = resolveConfig({ providerId: 'magpie' })
   assert.equal(cfg.sessionSpeedEnabled, true)
   assert.equal(cfg.sessionContextWindowEnabled, true)
-  assert.ok(cfg.sessionControlRoutes.some(({ provider, model }) => provider === sol.provider && model === sol.model))
-  assert.ok(cfg.sessionControlRoutes.some(({ provider, model }) => provider === astra.provider && model === astra.model))
+  assert.deepEqual(cfg.sessionControlRoutes, [])
   assert.deepEqual(resolveConfig({ sessionControlRoutes: [] }).sessionControlRoutes, [])
   const validate = Config['~standard'].validate
   assert.deepEqual(validate({ sessionSpeedEnabled: false, apiKey: 'unchanged' }), { value: { sessionSpeedEnabled: false, apiKey: 'unchanged' } })
@@ -121,16 +128,21 @@ test('config enables the GPT-6.2 routes and validates custom options', () => {
   }
   assert.match(issue({ sessionSpeedEnabled: 'false' }), /boolean/)
   assert.match(issue({ sessionControlRoutes: [sol, sol] }), /duplicates/)
+  assert.match(issue({ sessionControlRoutes: [{ ...sol, speed: { options: [], default: 'fast' } }] }), /distinct/)
+  assert.match(issue({ sessionControlRoutes: [{ ...sol, contextWindow: { options: [1, 1], default: 1 } }] }), /distinct/)
   assert.match(issue({ sessionControlRoutes: [{ ...sol, contextWindow: { options: [1.5], default: 1.5 } }] }), /positive integer/)
   assert.match(issue({ sessionControlRoutes: [{ ...sol, speed: { options: ['fast'], default: 'standard' } }] }), /included/)
 })
 
-test('Codex Astra 6.3 offers Standard and Fast only in draft and bound sessions', async (t) => {
+test('the configured speed list alone controls draft and bound sessions, including single tiers', async (t) => {
   const route = { provider: 'magpie', model: 'codex/gpt-6.3-astra' }
-  const f = fixture(statePath(t))
+  const f = fixture(statePath(t), { sessionControlRoutes: [{
+    ...route, speed: { options: ['standard', 'fast'], default: 'fast' }, contextWindow: windowOptions,
+  }] })
   const expected = {
     speed: { options: ['standard', 'fast'], value: 'fast' },
     contextWindow: { options: [272_000, 500_000, 872_000], value: 500_000 },
+    efforts: catalogEfforts,
   }
   assert.throws(() => f.controls.validateDraft({ ...route, controls: { speed: 'ultrafast' } }), { code: 'draft-model-controls-invalid' })
   assert.deepEqual(selection(f, 'unrelated', { ...route, model: 'group/gpt-6.3-astra' }), {})
@@ -142,36 +154,41 @@ test('Codex Astra 6.3 offers Standard and Fast only in draft and bound sessions'
   assert.equal((await send(f, postRequest('astra63', 'speed', 'fast', route))).status, 200)
   for (const options of [['standard', 'fast', 'ultrafast'], ['ultrafast']] as const) {
     const custom = fixture(statePath(t), { sessionControlRoutes: [{ ...route, speed: { options, default: 'ultrafast' } }] })
-    assert.deepEqual(selection(custom, 'custom', route), options.length === 1 ? {} : { speed: 'fast' })
+    assert.deepEqual(selection(custom, 'custom', route), { speed: 'ultrafast' })
+    add(custom, stubAgent('custom', route))
+    assert.deepEqual(custom.controls.get({ ...route, sessionId: 'custom' }).speed, { options, value: 'ultrafast' })
   }
 })
 
 test('GPT-6.2 Group routes expose and save controls under their exact model IDs', async (t) => {
-  const f = fixture(statePath(t))
   const variants = [
     { suffix: '', speed: 'fast', window: 500_000 },
     { suffix: '-272k', speed: 'standard', window: 272_000 },
     { suffix: '-500k-ultrafast', speed: 'ultrafast', window: 500_000 },
     { suffix: '-872k-fast', speed: 'fast', window: 872_000 },
-  ]
-  for (const family of ['sol', 'astra']) {
-    for (const { suffix, speed, window } of variants) {
-      const model = `group/gpt-6.2-${family}${suffix}`
-      const route = { provider: 'magpie', model }
-      add(f, stubAgent(model, route))
-      const response = await send(f, getRequest(model, route))
-      assert.equal(response.status, 200)
-      assert.deepEqual(await response.json(), { ok: true, value: {
-        speed: { options: ['standard', 'fast', 'ultrafast'], value: speed },
-        contextWindow: { options: [272_000, 500_000, 872_000], value: window },
-      } })
-      assert.equal((await send(f, postRequest(model, 'speed', 'ultrafast', route))).status, 200)
-      assert.equal((await send(f, postRequest(model, 'contextWindow', 872_000, route))).status, 200)
-      assert.deepEqual(selection(f, model, route), { speed: 'ultrafast', contextWindow: 872_000 })
-    }
+  ] as const
+  const routes = variants.map(({ suffix, speed, window }) => ({
+    provider: sol.provider, model: `group/gpt-6.2-sol${suffix}`,
+    speed: { ...speedOptions, default: speed }, contextWindow: { ...windowOptions, default: window },
+  }))
+  const f = fixture(statePath(t), { sessionControlRoutes: routes })
+  for (const { model, speed, contextWindow } of routes) {
+    const route = { provider: 'magpie', model }
+    add(f, stubAgent(model, route))
+    const response = await send(f, getRequest(model, route))
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { ok: true, value: {
+      speed: { options: ['standard', 'fast', 'ultrafast'], value: speed.default },
+      contextWindow: { options: [272_000, 500_000, 872_000], value: contextWindow.default },
+      efforts: catalogEfforts,
+    } })
+    assert.equal((await send(f, postRequest(model, 'speed', 'ultrafast', route))).status, 200)
+    assert.equal((await send(f, postRequest(model, 'contextWindow', 872_000, route))).status, 200)
+    assert.deepEqual(selection(f, model, route), { speed: 'ultrafast', contextWindow: 872_000 })
   }
   const route = { provider: 'magpie', model: 'group/gpt-6.2-sol-500k-ultrafast' }
   assert.deepEqual(selection(fixture(statePath(t), { sessionControlRoutes: [] }), route.model, route), {})
+  assert.deepEqual(selection(f, 'unrelated', { ...route, model: 'group/gpt-6.2-sol-272k-fast' }), {})
   assert.deepEqual(selection(f, 'unrelated', { provider: 'magpie', model: 'group/gpt-6.2-sol-preview' }), {})
 })
 
@@ -190,6 +207,7 @@ test('GET loads options without updating recency and models/sessions keep separa
     value: {
       speed: { options: ['standard', 'fast', 'ultrafast'], value: 'standard' },
       contextWindow: { options: [272_000, 500_000, 872_000], value: 500_000 },
+      efforts: catalogEfforts,
     },
   })
   assert.deepEqual(selection(f, 'second'), defaultChoice)
@@ -206,7 +224,7 @@ test('GET loads options without updating recency and models/sessions keep separa
   fourth.selected = astra
   assert.deepEqual(selection(f, 'fourth', astra), { ...defaultChoice, contextWindow: 872_000 })
   add(f, stubAgent('unsupported', other))
-  assert.deepEqual(await (await send(f, getRequest('unsupported', other))).json(), { ok: true, value: {} })
+  assert.deepEqual(await (await send(f, getRequest('unsupported', other))).json(), { ok: true, value: { efforts: catalogEfforts } })
 })
 
 test('draft validation distinguishes proven invalid controls from readiness and persistence failures', async (t) => {
@@ -216,7 +234,7 @@ test('draft validation distinguishes proven invalid controls from readiness and 
     await modelList.promise
     return Response.json({ data: [{ id: sol.model }] })
   } })
-  const config = resolveConfig({ providerId: sol.provider })
+  const config = resolveConfig(testConfig)
   const store = new SessionControlsStore(path)
   let sessionServiceReads = 0
   const controls = new SessionControls({ config, store, agents: () => { sessionServiceReads++; return undefined },
@@ -476,7 +494,7 @@ test('queued writes revalidate new configuration and await the durable outcome',
   assert.equal((await queuedWrite).status, 400)
   assert.deepEqual(await (await queuedRead).json(), {
     ok: true,
-    value: { contextWindow: { options: [272_000, 500_000, 872_000], value: 500_000 } },
+    value: { contextWindow: { options: [272_000, 500_000, 872_000], value: 500_000 }, efforts: catalogEfforts },
   })
   assert.deepEqual(selection(f, 'target'), defaultChoice)
   assert.deepEqual(selection(disabled, 'target'), { contextWindow: 500_000 })
@@ -536,6 +554,7 @@ test('independent flags preserve values, and stale options fall back to the conf
       assert.deepEqual(Object.keys((await result.json()).value), [
         ...(sessionSpeedEnabled ? ['speed'] : []),
         ...(sessionContextWindowEnabled ? ['contextWindow'] : []),
+        'efforts',
       ])
       assert.deepEqual(selection(current, 'target'), {
         ...(sessionSpeedEnabled ? { speed: 'ultrafast' } : {}),
@@ -551,6 +570,23 @@ test('independent flags preserve values, and stale options fall back to the conf
   const result = await send(revised, getRequest('target'))
   assert.deepEqual((await result.json()).value.efforts, ['high'])
   assert.deepEqual(selection(f, 'target'), { speed: 'ultrafast', contextWindow: 272_000 })
+})
+
+test('reloading Astra 6.2 with two tiers replaces obsolete ultrafast selections in existing and new sessions', async (t) => {
+  const path = statePath(t)
+  const previous = fixture(path, { sessionControlRoutes: [{ ...astra, speed: speedOptions, contextWindow: windowOptions }] })
+  add(previous, stubAgent('existing', astra))
+  assert.equal((await send(previous, postRequest('existing', 'speed', 'ultrafast', astra))).status, 200)
+  assert.equal((await send(previous, postRequest('existing', 'contextWindow', 872_000, astra))).status, 200)
+  assert.equal(selection(previous, 'existing', astra).speed, 'ultrafast')
+
+  const reloaded = fixture(path, {}, previous.agents)
+  add(reloaded, stubAgent('new', astra))
+  for (const sessionId of ['existing', 'new']) {
+    assert.deepEqual(selection(reloaded, sessionId, astra), { speed: 'fast', contextWindow: 872_000 })
+    assert.deepEqual(reloaded.controls.get({ ...astra, sessionId }).speed, { options: ['standard', 'fast'], value: 'fast' })
+    assert.equal((await send(reloaded, postRequest(sessionId, 'speed', 'ultrafast', astra))).status, 400)
+  }
 })
 
 test('both fields disabled bypass unreadable preference state and leave native efforts available', async (t) => {
@@ -576,14 +612,12 @@ test('both fields disabled bypass unreadable preference state and leave native e
 
 function batchFixture(path: string, config: DshMagpieConnectConfig = {}, validateSelection = async (_selection: SessionModelSelection) => {}) {
   const f = fixture(path, config)
-  const defaults: SessionModelSelection[] = []
   const controls = new SessionControls({
-    config: resolveConfig({ providerId: 'magpie', ...config }),
+    config: resolveConfig({ ...testConfig, ...config }),
     store: f.store,
     agents: () => f.agents,
     catalogEfforts: (model) => [sol.model, astra.model].includes(model) ? ['low', 'medium', 'high'] : [],
     validateSelection,
-    saveDefaultSelection: async (selection) => { defaults.push(selection) },
     warn: (error) => f.warnings.push(error),
   })
   const agent = stubAgent('target')
@@ -592,7 +626,7 @@ function batchFixture(path: string, config: DshMagpieConnectConfig = {}, validat
     selected.push(selection)
     agent.selected = selection
   }
-  const result = { ...f, controls, selected, defaults, agent }
+  const result = { ...f, controls, selected, agent }
   add(result, agent)
   return result
 }
@@ -614,12 +648,97 @@ async function batchView(f: ReturnType<typeof batchFixture>) {
   return value
 }
 
+test('catalog-only models allow running effort changes without creating speed or window state', async (t) => {
+  const path = statePath(t)
+  const route = { provider: 'private-gateway', model: 'qoder/DeepSeek-Flash' }
+  const levels = ['none', 'low', 'high', 'max']
+  const f = batchFixture(path, { sessionControlRoutes: [] })
+  const { agent } = f
+  agent.selected = { ...route, reasoningEffort: 'high' }
+  agent.status = 'running'
+  let available = true
+  const reload = (config: DshMagpieConnectConfig = {}) => new SessionControls({
+    config: resolveConfig({ providerId: route.provider, ...config }), store: f.store, agents: () => f.agents,
+    catalogEfforts: () => levels, catalogHasModel: model => available && model === route.model,
+    validateSelection: async () => assert.fail('running edits must validate synchronously'),
+    warn: error => f.warnings.push(error),
+  })
+  f.controls = reload()
+  const read = async () => (await (await send(f, getRequest(agent.id, route))).json()).value
+  const edit = (changes: unknown, revision?: string) => send(f, batchRequest(changes, revision, route, agent.id, true))
+  const initial = await read()
+  assert.equal(initial.runningEdits, true)
+  assert.deepEqual(initial.efforts, levels)
+  assert.equal(initial.speed, undefined)
+  assert.equal(initial.contextWindow, undefined)
+  assert.equal((await edit({ reasoningEffort: 'max' })).status, 400)
+  for (const invalid of [{ speed: 'fast' }, { contextWindow: 272_000 }, { reasoningEffort: 'medium' }]) {
+    assert.equal((await edit(invalid, initial.revision)).status, 400)
+  }
+  available = false
+  assert.equal((await read()).runningEdits, undefined)
+  assert.equal((await edit({ reasoningEffort: 'low' }, initial.revision)).status, 400)
+  available = true
+  f.controls = reload({ sessionControlRoutes: [], sessionSpeedEnabled: false, sessionContextWindowEnabled: false })
+  assert.equal((await edit({ reasoningEffort: 'max' }, initial.revision)).status, 409)
+  assert.deepEqual(f.selected, [])
+  for (const reasoningEffort of ['max', 'low', 'none', null]) {
+    const { revision } = await read()
+    const result = await edit({ reasoningEffort }, revision)
+    assert.equal(result.status, 200)
+    assert.equal((await result.json()).value.reasoningEffort, reasoningEffort)
+    assert.equal(agent.selected.reasoningEffort, reasoningEffort ?? undefined)
+    assert.equal((await edit({ reasoningEffort: 'high' }, revision)).status, 409)
+  }
+  assert.equal(f.selected.length, 4)
+  const child = stubAgent('child', route, agent.id)
+  child.status = 'running'
+  child.model.select = () => assert.fail('child effort belongs to the subagent service')
+  add(f, child)
+  const childView = f.controls.get({ ...route, sessionId: child.id })
+  assert.equal((await send(f, batchRequest({ reasoningEffort: 'max' }, childView.revision, route, child.id, true))).status, 409)
+  assert.equal(existsSync(path), false)
+  assert.deepEqual(f.warnings, [])
+})
+
+test('only a nonempty catalog intersection allows effort edits or reset, even on a speed route', async (t) => {
+  const f = batchFixture(statePath(t), { sessionControlRoutes: [] })
+  f.agent.status = 'running'
+  const configure = (efforts: readonly string[] | undefined, catalog: readonly string[]) => new SessionControls({
+    config: resolveConfig({ providerId: sol.provider, sessionControlRoutes: [{ ...sol, efforts, speed: speedOptions }] }),
+    store: f.store, agents: () => f.agents, catalogEfforts: () => catalog, catalogHasModel: () => true,
+    validateSelection: async () => {}, warn: error => f.warnings.push(error),
+  })
+  for (const [allowlist, catalog] of [[[], catalogEfforts], [['max'], catalogEfforts], [undefined, []]] as const) {
+    f.controls = configure(allowlist, catalog)
+    const initial = await batchView(f)
+    assert.equal(initial.runningEdits, true)
+    assert.deepEqual(initial.efforts, [])
+    for (const reasoningEffort of [null, 'high']) {
+      const change = { speed: 'standard', reasoningEffort }
+      assert.equal((await send(f, batchRequest(change, initial.revision, sol, f.agent.id, true))).status, 400)
+      assert.deepEqual(await batchView(f), initial)
+    }
+  }
+  assert.deepEqual(f.selected, [])
+  f.controls = configure(['high'], catalogEfforts)
+  const single = await batchView(f)
+  assert.deepEqual(single.efforts, ['high'])
+  assert.equal((await send(f, batchRequest({ reasoningEffort: 'high' }, single.revision, sol, f.agent.id, true))).status, 200)
+  const legacy = batchFixture(statePath(t), { sessionControlRoutes: [] })
+  const before = await batchView(legacy)
+  assert.equal(before.runningEdits, undefined)
+  legacy.agent.status = 'running'
+  assert.equal((await send(legacy, batchRequest({ reasoningEffort: 'high' }, before.revision, sol, legacy.agent.id, true))).status, 400)
+  assert.deepEqual(legacy.selected, [])
+})
+
 test('running POST bypasses legacy validation and a restored shrink is checked once with a bounded fallback', async (t) => {
   let inputTokens = 250_000
   let initiator: SessionControlsAgent | undefined
   const f = batchFixture(statePath(t))
   const makeControls = (store: SessionControlsStore) => new SessionControls({
-    config: resolveConfig({ providerId: 'magpie' }),
+    config: resolveConfig(testConfig),
     store,
     agents: () => ({ get: (id) => f.agents.get(id), currentInitiator: () => initiator }),
     catalogEfforts: () => ['medium', 'high'],
@@ -710,7 +829,6 @@ test('batch validates every field before a write, records raw effort and rejects
   }
   assert.deepEqual(validated, [{ ...sol, reasoningEffort: 'low' }])
   assert.deepEqual(f.selected, [])
-  assert.deepEqual(f.defaults, [])
 
   const changes = { speed: 'ultrafast', contextWindow: 872_000, reasoningEffort: 'high' }
   const writes = await Promise.all([send(f, batchRequest(changes, original.revision)),
@@ -728,14 +846,12 @@ test('batch validates every field before a write, records raw effort and rejects
   assert.equal(saved.contextWindow.value, 872_000)
   assert.equal(saved.reasoningEffort, 'high')
   assert.deepEqual(f.selected, [{ ...sol, reasoningEffort: 'high' }])
-  assert.deepEqual(f.defaults, f.selected)
   assert.deepEqual(selection(fixture(path, {}, f.agents), 'target'), { speed: 'ultrafast', contextWindow: 872_000 })
 
   const reset = await send(f, batchRequest({ reasoningEffort: null }, saved.revision))
   assert.equal(reset.status, 200)
   assert.equal((await reset.json()).value.reasoningEffort, null)
   assert.deepEqual(f.selected.at(-1), sol)
-  assert.deepEqual(f.defaults.at(-1), sol)
 })
 
 test('batch passes a matching current effort to native selection for recording', async (t) => {
@@ -746,7 +862,6 @@ test('batch passes a matching current effort to native selection for recording',
   const saved = await send(f, batchRequest({ reasoningEffort: 'medium' }, original.revision))
   assert.equal(saved.status, 200)
   assert.deepEqual(f.selected, [fallback])
-  assert.deepEqual(f.defaults, [fallback])
 })
 
 test('batch rechecks the native effort after asynchronous validation', async (t) => {
@@ -771,7 +886,7 @@ test('another process invalidates cached revisions and keeps its draft receipt a
   const path = statePath(t)
   const f = batchFixture(path)
   const original = await batchView(f)
-  const route = resolveConfig({ providerId: sol.provider }).sessionControlRoutes.find(r => r.model === sol.model)!
+  const route = testRoutes[0]
   const child = `
     import { SessionControlsStore } from ${JSON.stringify(new URL('../src/session-controls.ts', import.meta.url))}
     const store = new SessionControlsStore(process.argv[1])
@@ -847,7 +962,6 @@ test('native write failure restores session and recent preferences and reports f
   assert.deepEqual(await batchView(f), original)
   assert.equal(contested, true)
   assert.deepEqual(f.selected, [{ ...sol, reasoningEffort: 'high' }, sol])
-  assert.deepEqual(f.defaults, [])
 
   const backup = `${path}.written`
   f.agent.model.select = () => {
@@ -859,7 +973,6 @@ test('native write failure restores session and recent preferences and reports f
   assert.equal(failure.status, 500)
   assert.match((await failure.json()).error, /Could not restore.*confirm/)
   assert.ok(f.warnings.at(-1) instanceof AggregateError)
-  assert.deepEqual(f.defaults, [])
   const recovered = await batchView(f)
   assert.equal(recovered.speed.value, 'ultrafast')
   assert.equal(recovered.contextWindow.value, 872_000)
@@ -895,7 +1008,7 @@ test('batch preserves independent flags, including effort on an unlisted Magpie 
   for (const unsupported of [other, { ...sol, provider: 'other-provider' }]) {
     f.agent.selected = unsupported
     const get = await send(f, getRequest('target', unsupported))
-    assert.deepEqual(await get.json(), { ok: true, value: {} })
+    assert.deepEqual(await get.json(), { ok: true, value: unsupported.provider === sol.provider ? { efforts: [] } : {} })
     assert.equal((await send(f, batchRequest({ reasoningEffort: 'high' }, undefined, unsupported))).status, 400)
   }
 })
@@ -919,7 +1032,7 @@ test('subagent sessions retain speed and window writes but reject effort before 
   assert.equal(saved.status, 200)
   assert.deepEqual(selection(f, child.id), { speed: 'ultrafast', contextWindow: 872_000 })
   assert.equal((await send(f, postRequest(child.id, 'speed', 'standard'))).status, 200)
-  assert.deepEqual(f.defaults, [])
+  assert.deepEqual(f.selected, [])
 })
 
 test('apply registers GET/POST on connection.fetch and shares lifecycle data with the adapter', async (t) => {
@@ -964,7 +1077,13 @@ test('apply registers GET/POST on connection.fetch and shares lifecycle data wit
     },
   }
   t.after(() => { for (const dispose of disposers) dispose() })
-  apply(ctx, { providerId: 'magpie', dataDir: dirname(path) })
+  const loaded = deferred()
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [{
+    id: sol.model, reasoning: true, supported_reasoning_levels: catalogEfforts,
+  }] }))
+  ctx.emit = () => { if (adapter?.listModels(sol.provider).some(({ id }) => id === sol.model)) loaded.resolve() }
+  apply(ctx, { ...testConfig, apiKey: 'test-key', baseUrl: 'https://gateway.test/v1', dataDir: dirname(path) })
+  await loaded.promise
   const route = routes.get(SESSION_CONTROLS_API)
   assert.deepEqual(route?.methods, ['GET', 'POST'])
   const parent = stubAgent('host-parent')
@@ -1006,7 +1125,20 @@ test('apply registers GET/POST on connection.fetch and shares lifecycle data wit
   assert.deepEqual(target.selected, sol)
   assert.deepEqual(validationCalls, [sol, sol])
   assert.deepEqual(providerReads, [sol.provider, sol.provider])
-  assert.deepEqual(defaultSaves, [sol])
+  assert.deepEqual(defaultSaves, [])
+  for (const status of ['idle', 'running'] as const) {
+    target.status = status
+    for (const reasoningEffort of ['low', null]) {
+      const { value } = await (await route.fetch(getRequest(target.id))).json()
+      assert.equal(value.runningEdits, true)
+      const save = await route.fetch(batchRequest({ reasoningEffort }, value.revision, sol, target.id,
+        status === 'running' ? true : undefined))
+      assert.equal(save.status, 200)
+      assert.equal(target.selected.reasoningEffort, reasoningEffort ?? undefined)
+      assert.deepEqual(parent.selected, sol)
+      assert.deepEqual(defaultSaves, [], `${status} effort edits and resets are session-local`)
+    }
+  }
   initiator = target
   assert.equal(adapter.resolveModel(sol.provider, sol.model).context.contextWindow, 872_000)
 

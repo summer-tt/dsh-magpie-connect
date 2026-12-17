@@ -286,6 +286,7 @@ test('ModelCatalog falls back to the static snapshot while the gateway is down',
   const catalog = new ModelCatalog({ fetchImpl: fail, baseUrl: 'http://127.0.0.1:3425' })
   await catalog.refreshOnce()
   assert.deepEqual(catalog.list(), staticMagpieModels.map((entry) => entry.id))
+  assert.equal(catalog.canEditRunning('codex/gpt-5.6-terra'), false)
   assert.equal(catalog.decision('vercel/openai/gpt-4.1').allowed, true)
   assert.equal(catalog.decision('unknown-model').allowed, false)
   assert.equal(catalog.snapshot().status, 'pending')
@@ -295,6 +296,38 @@ test('ModelCatalog falls back to the static snapshot while the gateway is down',
   // as the group and retain their curated model name.
   assert.equal(staticMagpieModels.find((entry) => entry.id === 'codex/gpt-6-luna')?.displayName, 'Codex/GPT-6-Luna')
   catalog.stop()
+})
+
+test('running edits require a fresh live directory for the current endpoint, credentials and model', async () => {
+  const model = 'qoder/DeepSeek-Flash'
+  let now = 1
+  const responses: Record<string, unknown> = { '*': { data: [{ id: model }] } }
+  const baseUrl = 'https://gateway.test/v1'
+  const catalog = new ModelCatalog({ baseUrl, fetchImpl: fakeFetch(responses), now: () => now })
+  await catalog.refreshOnce()
+  assert.equal(catalog.canEditRunning(model), true)
+  catalog.setEnabled([])
+  assert.equal(catalog.canEditRunning(model), false)
+  catalog.setEnabled(null)
+  now += 601_000
+  assert.equal(catalog.canEditRunning(model), false)
+  assert.equal(catalog.draftRouteStatus(model), 'available')
+  await catalog.refreshOnce()
+  assert.equal(catalog.canEditRunning(model), true)
+  responses['*'] = new Error('disconnected')
+  await catalog.refreshOnce()
+  assert.equal(catalog.canEditRunning(model), false)
+  assert.deepEqual(catalog.list(), [model])
+  responses['*'] = { data: [{ id: 'other' }] }
+  await catalog.refreshOnce()
+  assert.equal(catalog.canEditRunning(model), false)
+  assert.equal(catalog.canEditRunning('other'), true)
+  catalog.setEndpoint(baseUrl, 'new-test-key')
+  assert.equal(catalog.canEditRunning('other'), false)
+  await catalog.refreshOnce()
+  assert.equal(catalog.canEditRunning('other'), true)
+  catalog.stop()
+  assert.equal(catalog.canEditRunning('other'), false)
 })
 
 test('a legacy on-disk cache keeps its ids but shows bare-id labels', async () => {
@@ -315,6 +348,7 @@ test('a legacy on-disk cache keeps its ids but shows bare-id labels', async () =
     // Ids and capabilities survive; the stale bare name is replaced by the id.
     assert.equal(catalog.getEntry('codex/gpt-6-luna')?.displayName, 'codex/gpt-6-luna')
     assert.equal(catalog.getEntry('codex/gpt-6-luna')?.contextWindow, 272000)
+    assert.equal(catalog.canEditRunning('codex/gpt-6-luna'), false)
     catalog.stop()
 
     // A successful refresh rewrites the cache with the new schema + labels.

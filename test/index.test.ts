@@ -686,6 +686,9 @@ test('discover asks the endpoint the form shows, not the saved one', async (t) =
   const found = await callRoute(ctx.routes, DISCOVER_API, 'POST', { baseUrl: typed.origin, apiKey: 'typed-key' })
   const value = (found.payload as { value: { models: Array<{ id: string }> } }).value
   assert.deepEqual(value.models.map((row) => row.id), ['typed-only'])
+  const listed = await callRoute(ctx.routes, MODELS_API, 'GET')
+  const active = (listed.payload as { value: { models: Array<{ id: string }> } }).value.models
+  assert.deepEqual(active.map(row => row.id), ['a', 'b'], 'an unsaved endpoint cannot replace the active catalog')
 })
 
 test('discover reports gateway failures and a missing key instead of throwing', async (t) => {

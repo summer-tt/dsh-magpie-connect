@@ -296,7 +296,10 @@ test('Codex Astra 6.3 draft controls reach the gateway with the exact tier and w
   const directory = mkdtempSync(join(tmpdir(), 'magpie-astra63-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const controls = new SessionControls({
-    config: resolveConfig({ providerId: provider }),
+    config: resolveConfig({ providerId: provider, sessionControlRoutes: [{
+      ...route, speed: { options: ['standard', 'fast'], default: 'fast' },
+      contextWindow: { options: [narrowWindow, catalogWindow, wideWindow], default: catalogWindow },
+    }] }),
     store: new SessionControlsStore(join(directory, 'controls.json')),
     agents: () => undefined,
     catalogEfforts: () => ['ultra'],
@@ -337,7 +340,10 @@ test('Group session controls reach Chat Completions with the selected model ID',
   const directory = mkdtempSync(join(tmpdir(), 'magpie-group-adapter-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const controls = new SessionControls({
-    config: resolveConfig({ providerId: provider }),
+    config: resolveConfig({ providerId: provider, sessionControlRoutes: [{
+      provider, model: groupModel, speed: { options: ['ultrafast'], default: 'ultrafast' },
+      contextWindow: { options: [narrowWindow], default: narrowWindow },
+    }] }),
     store: new SessionControlsStore(join(directory, 'controls.json')),
     agents: () => undefined,
     catalogEfforts: () => [],
