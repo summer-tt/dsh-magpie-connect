@@ -98,14 +98,14 @@ const css: Record<string, Record<string, string | number>> = {
   chipStale: { color: 'var(--dsw-alias-label-tertiary)', borderStyle: 'dashed' },
   candidateToolbar: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 },
   candidateSearch: { flex: 1, minWidth: 0 },
-  candidateList: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 320, margin: 0, padding: 0, listStyle: 'none', overflowY: 'auto' },
-  candidate: { borderRadius: 8 },
+  candidateList: { display: 'flex', flexDirection: 'column', gap: 2, width: 'max-content', minWidth: '100%', maxHeight: 'min(420px, calc(100vh - 280px))', margin: 0, padding: 0, listStyle: 'none', overflowY: 'auto' },
+  candidate: { borderRadius: 8, minWidth: 0 },
   // Mirrors the list's `item`: checkbox and a compact text column with the id,
   // display name, and capability chips.
   candidateLabel: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', cursor: 'pointer', minWidth: 0, width: '100%' },
   candidateCheckbox: { width: 15, height: 15, accentColor: 'var(--dsw-alias-brand-primary)', flex: 'none', cursor: 'pointer' },
   candidateText: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 8, rowGap: 2, minWidth: 0, flex: 1 },
-  candidateId: { minWidth: 0, flex: '0 1 auto', fontFamily: 'var(--ds-font-family-code)', fontSize: 13, lineHeight: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' },
+  candidateId: { minWidth: 0, flex: '0 1 auto', fontFamily: 'var(--ds-font-family-code)', fontSize: 13, lineHeight: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   candidateName: { minWidth: 0, flex: '0 1 auto', fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   candidateCopy: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 0', width: 0, height: 20, margin: 0, padding: 0, overflow: 'hidden', border: 0, borderRadius: 6, background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', opacity: 0, pointerEvents: 'none', transition: 'width 120ms ease, opacity 120ms ease, background 120ms ease' },
   candidateCopyVisible: { flexBasis: 20, width: 20, opacity: 1, pointerEvents: 'auto' },
@@ -440,6 +440,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
         title={text('fetchTitle')}
         closeLabel={text('close')}
         description={text('fetchDescription')}
+        className="magpieModelPickerDialog"
         footer={
           <>
             <Button variant="outline" onClick={closePicker}>
@@ -451,6 +452,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
           </>
         }
       >
+        <style>{`.magpieModelPickerDialog { width: min(760px, calc(100vw - 48px)); max-width: 760px; } @media (max-width: 700px) { .magpieModelPickerDialog { width: calc(100vw - 24px); } }`}</style>
         <div style={css.candidateToolbar}>
           <Input
             type="search"
