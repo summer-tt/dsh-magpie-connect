@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { text } from './i18n.ts'
 import {
@@ -87,8 +88,8 @@ const css: Record<string, Record<string, string | number>> = {
   item: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', borderRadius: 8, background: 'transparent' },
   removeButton: { border: '1px solid var(--dsw-alias-border-l2)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', padding: '3px 10px', borderRadius: 6, fontSize: 12, lineHeight: '18px', flex: 'none' },
   itemMain: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 },
-  // The visible label is `<group>/<name>`; the raw route id is only a hover
-  // title, so the list reads cleanly while the allowlist key stays inspectable.
+  // The visible label is the provider-qualified route id; the display name is
+  // shown as secondary text so same-name models remain distinguishable.
   itemId: { fontSize: 13, lineHeight: '20px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' },
   chips: { display: 'flex', gap: 6, flexWrap: 'wrap' },
   chip: { fontSize: 11, lineHeight: '18px', padding: '0 7px', borderRadius: 999, border: '1px solid var(--dsw-alias-border-l2)', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' },
@@ -99,13 +100,114 @@ const css: Record<string, Record<string, string | number>> = {
   candidateSearch: { flex: 1, minWidth: 0 },
   candidateList: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 320, margin: 0, padding: 0, listStyle: 'none', overflowY: 'auto' },
   candidate: { borderRadius: 8 },
-  // Mirrors the list's `item`: checkbox and a two-line text column (id, then
-  // chips) so a candidate reads the same as an enabled row.
-  candidateLabel: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', cursor: 'pointer' },
+  // Mirrors the list's `item`: checkbox and a compact text column with the id,
+  // display name, and capability chips.
+  candidateLabel: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', cursor: 'pointer', minWidth: 0, width: '100%' },
   candidateCheckbox: { width: 15, height: 15, accentColor: 'var(--dsw-alias-brand-primary)', flex: 'none', cursor: 'pointer' },
-  candidateText: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 },
-  candidateId: { fontSize: 13, lineHeight: '20px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' },
+  candidateText: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 8, rowGap: 2, minWidth: 0, flex: 1 },
+  candidateId: { minWidth: 0, flex: '0 1 auto', fontFamily: 'var(--ds-font-family-code)', fontSize: 13, lineHeight: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' },
+  candidateName: { minWidth: 0, flex: '0 1 auto', fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  candidateCopy: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 0', width: 0, height: 20, margin: 0, padding: 0, overflow: 'hidden', border: 0, borderRadius: 6, background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', opacity: 0, pointerEvents: 'none', transition: 'width 120ms ease, opacity 120ms ease, background 120ms ease' },
+  candidateCopyVisible: { flexBasis: 20, width: 20, opacity: 1, pointerEvents: 'auto' },
+  copyGlyph: { position: 'relative', display: 'inline-block', width: 14, height: 14, flex: 'none' },
+  copyGlyphBack: { position: 'absolute', top: 0, left: 4, width: 8, height: 8, border: '1.5px solid currentColor', borderRadius: 2 },
+  copyGlyphFront: { position: 'absolute', top: 4, left: 0, width: 8, height: 8, border: '1.5px solid currentColor', borderRadius: 2, background: 'var(--dsw-alias-bg-layer-1)' },
   candidateEmpty: { margin: '24px 0', textAlign: 'center', fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)' },
+}
+
+interface CandidateOptionProps {
+  key?: string
+  candidate: CandidateRow
+  picked: boolean
+  onToggle: (id: string) => void
+}
+
+/** Render one compact candidate with its provider-qualified id and copy action. */
+function CandidateOption(props: CandidateOptionProps): ReactNode {
+  const { candidate, picked, onToggle } = props
+  const [active, setActive] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => {
+    if (copyTimer.current !== undefined) clearTimeout(copyTimer.current)
+  }, [])
+  const touchDevice = typeof window !== 'undefined'
+    && window.matchMedia?.('(hover: none)').matches === true
+  const copyVisible = active || touchDevice || copied
+  const handleToggle = useCallback(() => { onToggle(candidate.id) }, [candidate.id, onToggle])
+  const onCopy = useCallback(async (event: { preventDefault: () => void; stopPropagation: () => void }): Promise<void> => {
+    event.preventDefault()
+    event.stopPropagation()
+    let copiedToHost = false
+    if (navigator.clipboard?.writeText !== undefined) {
+      try {
+        await navigator.clipboard.writeText(candidate.id)
+        copiedToHost = true
+      } catch {
+        copiedToHost = false
+      }
+    }
+    if (!copiedToHost && typeof document.execCommand === 'function') {
+      const helper = document.createElement('textarea')
+      helper.value = candidate.id
+      helper.setAttribute('readonly', '')
+      helper.style.position = 'fixed'
+      helper.style.left = '-9999px'
+      document.body.appendChild(helper)
+      helper.select()
+      try {
+        copiedToHost = document.execCommand('copy')
+      } catch {
+        copiedToHost = false
+      } finally {
+        helper.remove()
+      }
+    }
+    if (!copiedToHost) return
+    setCopied(true)
+    if (copyTimer.current !== undefined) clearTimeout(copyTimer.current)
+    copyTimer.current = setTimeout(() => { copyTimer.current = undefined; setCopied(false) }, 1000)
+  }, [candidate.id])
+  return (
+    <li style={css.candidate}>
+      <div
+        style={css.candidateLabel}
+        onMouseEnter={() => { setActive(true) }}
+        onMouseLeave={() => { setActive(false) }}
+        onFocus={() => { setActive(true) }}
+        onBlur={() => { setActive(false) }}
+      >
+        <input
+          type="checkbox"
+          style={css.candidateCheckbox}
+          checked={picked}
+          aria-label={candidate.id}
+          onChange={handleToggle}
+        />
+        <span style={css.candidateText}>
+          <span style={css.candidateId} title={candidate.id}>{candidate.id}</span>
+          <button
+            type="button"
+            style={{ ...css.candidateCopy, ...(copyVisible ? css.candidateCopyVisible : {}) }}
+            aria-label={`${text(copied ? 'copiedModelId' : 'copyModelId')}: ${candidate.id}`}
+            title={candidate.id}
+            onClick={(event: { preventDefault: () => void; stopPropagation: () => void }) => { void onCopy(event) }}
+          >
+            <span style={css.copyGlyph} aria-hidden="true">
+              <span style={css.copyGlyphBack} />
+              <span style={css.copyGlyphFront} />
+            </span>
+          </button>
+          <span style={css.candidateName} title={candidate.displayName}>{candidate.displayName}</span>
+          <span style={css.chips}>
+            {chipsFor(candidate).map((chip) => (
+              <span key={chip.key} style={css.chip}>{chip.label}</span>
+            ))}
+          </span>
+        </span>
+      </div>
+    </li>
+  )
 }
 
 /** Format a token count the way the chips read it. */
@@ -178,13 +280,13 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
   const enabledRows = useMemo(() => models.filter((row) => offeredIds.has(row.id)), [models, offeredIds])
   const visibleRows = useMemo(() => filterRows(enabledRows, filter), [enabledRows, filter])
 
-  const togglePicked = (id: string): void => {
+  const togglePicked = useCallback((id: string): void => {
     setPicked((current) => {
       const next = new Set(current)
       if (!next.delete(id)) next.add(id)
       return next
     })
-  }
+  }, [])
 
   const visibleCandidates = useMemo(() => {
     const needle = candidateQuery.trim().toLowerCase()
@@ -369,31 +471,12 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
         ) : (
           <ul style={css.candidateList}>
             {visibleCandidates.map((candidate) => (
-              <li key={candidate.id} style={css.candidate}>
-                <label style={css.candidateLabel}>
-                  <input
-                    type="checkbox"
-                    style={css.candidateCheckbox}
-                    checked={picked.has(candidate.id)}
-                    onChange={() => togglePicked(candidate.id)}
-                  />
-                  <span style={css.candidateText}>
-                    <span style={css.candidateId} title={candidate.id}>
-                      {candidate.displayName}
-                    </span>
-                    {/* Second line, mirroring the list's rows: capability chips
-                        under the `<group>/<name>` label. The raw route id is
-                        only a hover title, so both lists read the same way. */}
-                    <span style={css.chips}>
-                      {chipsFor(candidate).map((chip) => (
-                        <span key={chip.key} style={css.chip}>
-                          {chip.label}
-                        </span>
-                      ))}
-                    </span>
-                  </span>
-                </label>
-              </li>
+              <CandidateOption
+                key={candidate.id}
+                candidate={candidate}
+                picked={picked.has(candidate.id)}
+                onToggle={togglePicked}
+              />
             ))}
           </ul>
         )}
