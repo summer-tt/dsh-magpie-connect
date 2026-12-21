@@ -42,6 +42,11 @@ export interface ModelRow {
 /** One discovered candidate: a {@link ModelRow} without this plugin's own allowlist flag. */
 export type CandidateRow = Omit<ModelRow, 'enabled'>
 
+/** Add the Magpie provider prefix to the id copied from the model picker. */
+export function copiedModelId(modelId: string): string {
+  return modelId.startsWith('magpie/') ? modelId : `magpie/${modelId}`
+}
+
 /**
  * Which candidates a fresh fetch should start checked.
  *

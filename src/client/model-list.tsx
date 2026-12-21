@@ -8,6 +8,7 @@ import {
   initialPicked,
   toggleAllPicked,
   toggleAllWouldClear,
+  copiedModelId,
   type CandidateRow,
   type ModelRow,
 } from './model-visibility.ts'
@@ -125,6 +126,7 @@ interface CandidateOptionProps {
 /** Render one compact candidate with its provider-qualified id and copy action. */
 function CandidateOption(props: CandidateOptionProps): ReactNode {
   const { candidate, picked, onToggle } = props
+  const copyId = copiedModelId(candidate.id)
   const [active, setActive] = useState(false)
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -141,7 +143,7 @@ function CandidateOption(props: CandidateOptionProps): ReactNode {
     let copiedToHost = false
     if (navigator.clipboard?.writeText !== undefined) {
       try {
-        await navigator.clipboard.writeText(candidate.id)
+        await navigator.clipboard.writeText(copyId)
         copiedToHost = true
       } catch {
         copiedToHost = false
@@ -149,7 +151,7 @@ function CandidateOption(props: CandidateOptionProps): ReactNode {
     }
     if (!copiedToHost && typeof document.execCommand === 'function') {
       const helper = document.createElement('textarea')
-      helper.value = candidate.id
+      helper.value = copyId
       helper.setAttribute('readonly', '')
       helper.style.position = 'fixed'
       helper.style.left = '-9999px'
@@ -167,7 +169,7 @@ function CandidateOption(props: CandidateOptionProps): ReactNode {
     setCopied(true)
     if (copyTimer.current !== undefined) clearTimeout(copyTimer.current)
     copyTimer.current = setTimeout(() => { copyTimer.current = undefined; setCopied(false) }, 1000)
-  }, [candidate.id])
+  }, [copyId])
   return (
     <li style={css.candidate}>
       <div
@@ -189,8 +191,8 @@ function CandidateOption(props: CandidateOptionProps): ReactNode {
           <button
             type="button"
             style={{ ...css.candidateCopy, ...(copyVisible ? css.candidateCopyVisible : {}) }}
-            aria-label={`${text(copied ? 'copiedModelId' : 'copyModelId')}: ${candidate.id}`}
-            title={candidate.id}
+            aria-label={`${text(copied ? 'copiedModelId' : 'copyModelId')}: ${copyId}`}
+            title={copyId}
             onClick={(event: { preventDefault: () => void; stopPropagation: () => void }) => { void onCopy(event) }}
           >
             <span style={css.copyGlyph} aria-hidden="true">
