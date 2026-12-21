@@ -38,6 +38,8 @@ export interface ModelRow {
 }
 /** One discovered candidate: a {@link ModelRow} without this plugin's own allowlist flag. */
 export type CandidateRow = Omit<ModelRow, 'enabled'>;
+/** Add the Magpie provider prefix to the id copied from the model picker. */
+export declare function copiedModelId(modelId: string): string;
 /**
  * Which candidates a fresh fetch should start checked.
  *
