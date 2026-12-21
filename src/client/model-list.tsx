@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { text } from './i18n.ts'
 import {
@@ -97,15 +98,69 @@ const css: Record<string, Record<string, string | number>> = {
   chipStale: { color: 'var(--dsw-alias-label-tertiary)', borderStyle: 'dashed' },
   candidateToolbar: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 },
   candidateSearch: { flex: 1, minWidth: 0 },
-  candidateList: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 320, margin: 0, padding: 0, listStyle: 'none', overflowY: 'auto' },
+  candidateList: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 'min(520px, calc(100vh - 360px))', margin: 0, padding: 0, listStyle: 'none', overflowY: 'auto' },
   candidate: { borderRadius: 8 },
   // Mirrors the list's `item`: checkbox and a two-line text column (id, then
   // chips) so a candidate reads the same as an enabled row.
-  candidateLabel: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', cursor: 'pointer' },
+  candidateLabel: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, width: '100%', padding: '8px 10px', cursor: 'pointer' },
   candidateCheckbox: { width: 15, height: 15, accentColor: 'var(--dsw-alias-brand-primary)', flex: 'none', cursor: 'pointer' },
-  candidateText: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 },
-  candidateId: { fontSize: 13, lineHeight: '20px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' },
+  candidateText: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 8, rowGap: 2, minWidth: 0, flex: 1 },
+  candidateId: { minWidth: 0, flex: '0 1 auto', fontFamily: 'var(--ds-font-family-code)', fontSize: 13, lineHeight: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  candidateName: { minWidth: 0, maxWidth: '54%', flex: '0 1 auto', fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  candidateDetails: { flexBasis: '100%', color: 'var(--dsw-alias-label-tertiary)', fontSize: 11, lineHeight: '16px' },
+  candidateCopy: { display: 'inline-grid', placeItems: 'center', flex: '0 0 0', width: 0, height: 20, padding: 0, overflow: 'hidden', border: 0, borderRadius: 6, background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', opacity: 0, pointerEvents: 'none', transition: 'width 120ms ease, opacity 120ms ease, background 120ms ease' },
+  candidateCopyVisible: { flexBasis: 20, width: 20, opacity: 1, pointerEvents: 'auto' },
+  copyGlyph: { position: 'relative', display: 'inline-block', width: 14, height: 14 },
+  copyGlyphBack: { position: 'absolute', top: 0, left: 4, width: 8, height: 8, border: '1.5px solid currentColor', borderRadius: 2 },
+  copyGlyphFront: { position: 'absolute', top: 4, left: 0, width: 8, height: 8, border: '1.5px solid currentColor', borderRadius: 2, background: 'var(--dsw-alias-bg-layer-1)' },
   candidateEmpty: { margin: '24px 0', textAlign: 'center', fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)' },
+}
+
+function copiedModelId(modelId: string): string {
+  return modelId.startsWith('magpie/') ? modelId : `magpie/${modelId}`
+}
+
+interface CandidateOptionProps {
+  key?: string
+  candidate: CandidateRow
+  picked: boolean
+  onToggle: (id: string) => void
+}
+
+function CandidateOption(props: CandidateOptionProps): ReactNode {
+  const { candidate, picked, onToggle } = props
+  const [active, setActive] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current) }, [])
+  const copyId = copiedModelId(candidate.id)
+  const handleToggle = useCallback(() => { onToggle(candidate.id) }, [candidate.id, onToggle])
+  const copy = useCallback(async (event: { preventDefault: () => void; stopPropagation: () => void }) => {
+    event.preventDefault(); event.stopPropagation()
+    try {
+      await navigator.clipboard.writeText(copyId)
+    } catch {
+      return
+    }
+    setCopied(true)
+    if (timer.current !== undefined) clearTimeout(timer.current)
+    timer.current = setTimeout(() => { timer.current = undefined; setCopied(false) }, 1000)
+  }, [copyId])
+  return (
+    <li style={css.candidate}>
+      <div style={css.candidateLabel} onMouseEnter={() => setActive(true)} onMouseLeave={() => setActive(false)}>
+        <input type="checkbox" style={css.candidateCheckbox} checked={picked} aria-label={candidate.id} onChange={handleToggle} />
+        <span style={css.candidateText}>
+          <span style={css.candidateId} title={candidate.id}>{candidate.id}</span>
+          <button type="button" style={{ ...css.candidateCopy, ...(active || copied ? css.candidateCopyVisible : {}) }} aria-label={`${text(copied ? 'copiedModelId' : 'copyModelId')}: ${copyId}`} title={copyId} onClick={(event: { preventDefault: () => void; stopPropagation: () => void }) => { void copy(event) }}>
+            <span style={css.copyGlyph} aria-hidden="true"><span style={css.copyGlyphBack} /><span style={css.copyGlyphFront} /></span>
+          </button>
+          <span style={css.candidateName} title={candidate.displayName}>{candidate.displayName}</span>
+          <span style={css.candidateDetails}>{chipsFor(candidate).map(chip => chip.label).join(' · ')}</span>
+        </span>
+      </div>
+    </li>
+  )
 }
 
 /** Format a token count the way the chips read it. */
@@ -338,6 +393,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
         title={text('fetchTitle')}
         closeLabel={text('close')}
         description={text('fetchDescription')}
+        className="magpieInlinePickerDialog"
         footer={
           <>
             <Button variant="outline" onClick={closePicker}>
@@ -349,6 +405,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
           </>
         }
       >
+        <style>{`.magpieInlinePickerDialog { width: min(720px, calc(100vw - 48px)); max-width: 720px; } @media (max-width: 700px) { .magpieInlinePickerDialog { width: calc(100vw - 24px); } }`}</style>
         <div style={css.candidateToolbar}>
           <Input
             type="search"
@@ -369,31 +426,7 @@ export function ModelListEditor(props: ModelListEditorProps): unknown {
         ) : (
           <ul style={css.candidateList}>
             {visibleCandidates.map((candidate) => (
-              <li key={candidate.id} style={css.candidate}>
-                <label style={css.candidateLabel}>
-                  <input
-                    type="checkbox"
-                    style={css.candidateCheckbox}
-                    checked={picked.has(candidate.id)}
-                    onChange={() => togglePicked(candidate.id)}
-                  />
-                  <span style={css.candidateText}>
-                    <span style={css.candidateId} title={candidate.id}>
-                      {candidate.displayName}
-                    </span>
-                    {/* Second line, mirroring the list's rows: capability chips
-                        under the `<group>/<name>` label. The raw route id is
-                        only a hover title, so both lists read the same way. */}
-                    <span style={css.chips}>
-                      {chipsFor(candidate).map((chip) => (
-                        <span key={chip.key} style={css.chip}>
-                          {chip.label}
-                        </span>
-                      ))}
-                    </span>
-                  </span>
-                </label>
-              </li>
+              <CandidateOption key={candidate.id} candidate={candidate} picked={picked.has(candidate.id)} onToggle={togglePicked} />
             ))}
           </ul>
         )}
