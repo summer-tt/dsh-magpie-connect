@@ -15,6 +15,8 @@
  */
 /** Where the picker is getting one model from right now. */
 export type ModelSource = 'gateway' | 'static' | 'none';
+/** Provider-qualified id used for clipboard contents and accessible labels. */
+export declare function copiedModelId(modelId: string): string;
 /** One model row as the models route reports it. */
 export interface ModelRow {
     /** Route id: what requests, session history and the allowlist carry. */

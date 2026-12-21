@@ -7,6 +7,7 @@ import {
   initialPicked,
   toggleAllPicked,
   toggleAllWouldClear,
+  copiedModelId,
   type CandidateRow,
   type ModelRow,
 } from '../src/client/model-visibility.ts'
@@ -30,6 +31,11 @@ test('initialPicked pre-ticks exactly what the picker already offers', () => {
   // A candidate the allowlist does not include starts unchecked — a fetch alone
   // must never add a model behind the user's back.
   assert.equal(picked.has('b'), false)
+})
+
+test('copiedModelId includes the provider prefix exactly once', () => {
+  assert.equal(copiedModelId('qoder/deepseek-v4.1-flash-1214'), 'magpie/qoder/deepseek-v4.1-flash-1214')
+  assert.equal(copiedModelId('magpie/qoder/deepseek-v4.1-flash-1214'), 'magpie/qoder/deepseek-v4.1-flash-1214')
 })
 
 test('enabledAfterAdopt stores exactly the ticked candidates', () => {

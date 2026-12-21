@@ -8,6 +8,7 @@ import {
   initialPicked,
   toggleAllPicked,
   toggleAllWouldClear,
+  copiedModelId,
   type CandidateRow,
   type ModelRow,
 } from './model-visibility.ts'
@@ -110,31 +111,46 @@ const css: Record<string, Record<string, string | number>> = {
   candidateName: { minWidth: 0, overflow: 'hidden', fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   candidateChips: { display: 'flex', flexWrap: 'wrap', gap: 6, minWidth: 0 },
   candidateChip: { padding: '1px 7px', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 999, color: 'var(--dsw-alias-label-secondary)', fontSize: 11, lineHeight: '18px', whiteSpace: 'nowrap' },
-  candidateCopy: { display: 'inline-grid', placeItems: 'center', flex: '0 0 0', width: 0, height: 20, padding: 0, overflow: 'hidden', border: 0, background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', opacity: 0, pointerEvents: 'none' },
+  candidateCopy: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 3, flex: '0 0 0', width: 0, height: 20, padding: 0, overflow: 'hidden', border: 0, background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', opacity: 0, pointerEvents: 'none', cursor: 'pointer' },
   candidateCopyVisible: { flexBasis: 20, width: 20, opacity: 1, pointerEvents: 'auto' },
-  copyGlyph: { position: 'relative', display: 'inline-block', width: 14, height: 14 },
+  copyGlyph: { position: 'relative', display: 'inline-block', width: 14, height: 14, flex: '0 0 14px' },
   copyGlyphBack: { position: 'absolute', top: 0, left: 4, width: 8, height: 8, border: '1.5px solid currentColor', borderRadius: 2 },
   copyGlyphFront: { position: 'absolute', top: 4, left: 0, width: 8, height: 8, border: '1.5px solid currentColor', borderRadius: 2, background: 'var(--dsw-alias-bg-layer-1)' },
   candidateEmpty: { margin: '24px 0', textAlign: 'center', fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)' },
 }
 
-function copiedModelId(id: string): string { return id.startsWith('magpie/') ? id : `magpie/${id}` }
 function CandidateOption({ candidate, picked, onToggle }: { key?: string; candidate: CandidateRow; picked: boolean; onToggle: (id: string) => void }): ReactNode {
   const [active, setActive] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const [copyStatus, setCopyStatus] = useState<'copied' | 'failed' | undefined>(undefined)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current) }, [])
   const id = copiedModelId(candidate.id)
+  const copied = copyStatus === 'copied'
   const copy = useCallback(async (event: { preventDefault: () => void; stopPropagation: () => void }) => {
     event.preventDefault(); event.stopPropagation()
-    try { await navigator.clipboard.writeText(id) } catch { return }
-    setCopied(true); if (timer.current !== undefined) clearTimeout(timer.current)
-    timer.current = setTimeout(() => { timer.current = undefined; setCopied(false) }, 1000)
+    let ok = false
+    if (navigator.clipboard?.writeText !== undefined) {
+      try { await navigator.clipboard.writeText(id); ok = true } catch { ok = false }
+    }
+    if (!ok && typeof document.execCommand === 'function') {
+      const helper = document.createElement('textarea')
+      helper.value = id
+      helper.setAttribute('readonly', '')
+      helper.style.position = 'fixed'
+      helper.style.opacity = '0'
+      document.body.appendChild(helper)
+      helper.select()
+      try { ok = document.execCommand('copy') } catch { ok = false } finally { helper.remove() }
+    }
+    setCopyStatus(ok ? 'copied' : 'failed')
+    if (timer.current !== undefined) clearTimeout(timer.current)
+    timer.current = setTimeout(() => { timer.current = undefined; setCopyStatus(undefined) }, 1200)
   }, [id])
+  const feedback = copyStatus === undefined ? undefined : text(copyStatus === 'copied' ? 'copiedModelId' : 'copyFailed')
   return <li style={css.candidate}><label style={css.candidateLabel} onMouseEnter={() => setActive(true)} onMouseLeave={() => setActive(false)}>
     <input type="checkbox" style={css.candidateCheckbox} checked={picked} aria-label={candidate.id} onChange={() => onToggle(candidate.id)} />
     <span style={css.candidateText}>
-      <span style={css.candidateIdRow}><span style={css.candidateId} title={id}>{id}</span><button type="button" style={{ ...css.candidateCopy, ...(active || copied ? css.candidateCopyVisible : {}) }} aria-label={`${text(copied ? 'copiedModelId' : 'copyModelId')}: ${id}`} title={id} onClick={(event: { preventDefault: () => void; stopPropagation: () => void }) => { void copy(event) }}><span style={css.copyGlyph} aria-hidden="true"><span style={css.copyGlyphBack} /><span style={css.copyGlyphFront} /></span></button></span>
+      <span style={css.candidateIdRow}><span style={css.candidateId} title={id}>{id}</span><button type="button" style={{ ...css.candidateCopy, ...(active || copyStatus !== undefined ? css.candidateCopyVisible : {}), ...(copyStatus !== undefined ? { flexBasis: 'auto', width: 'auto', padding: '0 5px' } : {}) }} aria-label={`${feedback ?? text('copyModelId')}: ${id}`} title={feedback ?? id} onClick={(event: { preventDefault: () => void; stopPropagation: () => void }) => { void copy(event) }}>{feedback === undefined ? <span style={css.copyGlyph} aria-hidden="true"><span style={css.copyGlyphBack} /><span style={css.copyGlyphFront} /></span> : <span aria-live="polite">{copyStatus === 'copied' ? '✓ ' : ''}{feedback}</span>}</button></span>
       <span style={css.candidateName} title={candidate.displayName}>{candidate.displayName}</span>
       <span style={css.candidateChips}>{chipsFor(candidate).map(chip => <span key={chip.key} style={css.candidateChip}>{chip.label}</span>)}</span>
     </span>
