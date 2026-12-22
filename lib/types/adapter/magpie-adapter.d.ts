@@ -11,8 +11,8 @@ import { type AttachmentStore, type HarnessGenerateOptions, type ImageAttachment
  * structural, no host import.
  *
  * Images resolve through the harness attachment service; thinking levels come
- * from the gateway catalog and forward verbatim (including the `none`/`ultra`
- * extensions pi-ai does not model).
+ * from the gateway catalog. The `none` extension is forwarded when selected,
+ * while stale `ultra` selections are projected before reaching the gateway.
  */
 /** Structural pi-ai provider surface the adapter consumes. */
 export interface PiProviderLike {
@@ -119,14 +119,14 @@ export declare const DEFAULT_IDLE_TIMEOUT_MS = 60000;
  *
  * - `off` aliases `none` (explicitly disable thinking).
  * - `none` sends only when the model lists it; otherwise omitted.
- * - `ultra` sends when listed; otherwise degrades to the highest listed
- *   strength level (`max` → … → `minimal`).
+ * - `ultra` never leaves DSH. It degrades to the highest available effective
+ *   ordinary strength level (`max` → … → `minimal`).
  * - Known strength levels send verbatim when listed or when the model thinks
  *   without a ladder (gateway decides); otherwise clamped up-then-down to
  *   the nearest listed level so a stale remembered value never 400s.
  * - Unknown values and non-reasoning models omit.
  */
-export declare function planReasoningEffort(requested: unknown, model: string, catalog: Pick<CatalogLike, 'thinks' | 'supportsEffort' | 'reasoningFor'>): string | undefined;
+export declare function planReasoningEffort(requested: unknown, model: string, catalog: Pick<CatalogLike, 'thinks' | 'supportsEffort' | 'reasoningFor'>, allowedEffectiveEfforts?: readonly string[]): string | undefined;
 export declare class MagpieAdapter {
     #private;
     constructor(catalog: CatalogLike, options?: MagpieAdapterOptions);

@@ -610,13 +610,14 @@ test('both fields disabled bypass unreadable preference state and leave native e
   assert.equal(readFileSync(path, 'utf8'), 'not valid JSON')
 })
 
-function batchFixture(path: string, config: DshMagpieConnectConfig = {}, validateSelection = async (_selection: SessionModelSelection) => {}) {
+function batchFixture(path: string, config: DshMagpieConnectConfig = {}, validateSelection = async (_selection: SessionModelSelection) => {},
+  catalog: readonly string[] = ['low', 'medium', 'high']) {
   const f = fixture(path, config)
   const controls = new SessionControls({
     config: resolveConfig({ ...testConfig, ...config }),
     store: f.store,
     agents: () => f.agents,
-    catalogEfforts: (model) => [sol.model, astra.model].includes(model) ? ['low', 'medium', 'high'] : [],
+    catalogEfforts: (model) => [sol.model, astra.model].includes(model) ? catalog : [],
     validateSelection,
     warn: (error) => f.warnings.push(error),
   })
@@ -852,6 +853,62 @@ test('batch validates every field before a write, records raw effort and rejects
   assert.equal(reset.status, 200)
   assert.equal((await reset.json()).value.reasoningEffort, null)
   assert.deepEqual(f.selected.at(-1), sol)
+})
+
+test('GET projects a legacy ultra to the highest effective effort without changing native selection', async (t) => {
+  const path = statePath(t)
+  const route = { ...sol, efforts: ['low', 'high'] as const }
+  const catalog = ['low', 'medium', 'high', 'max', 'ultra'] as const
+  const f = batchFixture(path, { sessionControlRoutes: [{ ...route, speed: speedOptions, contextWindow: windowOptions }] },
+    async () => {}, catalog)
+  f.agent.selected = { ...sol, reasoningEffort: 'ultra' }
+
+  assert.deepEqual(f.controls.allowedEfforts(sol.provider, sol.model), ['low', 'high'])
+  const initial = await batchView(f)
+  assert.deepEqual(initial.efforts, ['low', 'high'])
+  assert.equal(initial.reasoningEffort, 'high')
+  assert.equal((await batchView(f)).revision, initial.revision)
+  assert.equal(f.agent.selected.reasoningEffort, 'ultra')
+
+  for (const hidden of ['ultra', 'max']) {
+    assert.equal((await send(f, batchRequest({ reasoningEffort: hidden }, initial.revision))).status, 400)
+  }
+
+  const speed = await send(f, batchRequest({ speed: 'standard' }, initial.revision))
+  assert.equal(speed.status, 200)
+  const afterSpeed = (await speed.json()).value
+  assert.equal(afterSpeed.reasoningEffort, 'high')
+  assert.notEqual(afterSpeed.revision, initial.revision)
+  assert.equal(f.agent.selected.reasoningEffort, 'ultra')
+
+  const context = await send(f, batchRequest({ contextWindow: 872_000 }, afterSpeed.revision))
+  assert.equal(context.status, 200)
+  const afterContext = (await context.json()).value
+  assert.equal(afterContext.contextWindow.value, 872_000)
+  assert.equal(afterContext.reasoningEffort, 'high')
+
+  const reset = await send(f, batchRequest({ reasoningEffort: null }, afterContext.revision))
+  assert.equal(reset.status, 200)
+  assert.equal((await reset.json()).value.reasoningEffort, null)
+  assert.equal(f.agent.selected.reasoningEffort, undefined)
+})
+
+test('route effort allowlists preserve omitted, empty and explicit ordinary-only semantics', async (t) => {
+  const catalog = ['low', 'medium', 'high', 'max', 'ultra'] as const
+  const cases = [
+    { label: 'omitted', efforts: undefined, expected: undefined },
+    { label: 'empty', efforts: [] as const, expected: [] },
+    { label: 'explicit', efforts: ['high', 'ultra'] as const, expected: ['high'] },
+  ] as const
+  for (const { label, efforts, expected } of cases) {
+    await t.test(label, () => {
+      const f = batchFixture(statePath(t), {
+        sessionControlRoutes: [{ ...sol, efforts, speed: speedOptions }],
+      }, async () => {}, catalog)
+      assert.deepEqual(f.controls.allowedEfforts(sol.provider, sol.model), expected)
+      assert.deepEqual(f.controls.get({ ...sol, sessionId: f.agent.id }).efforts, expected ?? catalog.slice(0, -1))
+    })
+  }
 })
 
 test('batch passes a matching current effort to native selection for recording', async (t) => {

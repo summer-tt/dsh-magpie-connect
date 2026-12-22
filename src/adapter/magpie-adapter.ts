@@ -4,6 +4,7 @@ import * as openaiResponses from '@earendil-works/pi-ai/api/openai-responses'
 
 import {
   ModelCatalog,
+  effectiveEffortsFor,
   modelApiForEntry,
   thinkingLevelMapFor,
   type EndpointApi,
@@ -33,8 +34,8 @@ import { WINDOW_BUDGET_FAILED } from '../session-controls.ts'
  * structural, no host import.
  *
  * Images resolve through the harness attachment service; thinking levels come
- * from the gateway catalog and forward verbatim (including the `none`/`ultra`
- * extensions pi-ai does not model).
+ * from the gateway catalog. The `none` extension is forwarded when selected,
+ * while stale `ultra` selections are projected before reaching the gateway.
  */
 
 /** Structural pi-ai provider surface the adapter consumes. */
@@ -198,8 +199,8 @@ const DSH_USER_AGENT = 'deepseek-harness/0.2.2-rc.1 (+https://github.com/deepsee
  *
  * - `off` aliases `none` (explicitly disable thinking).
  * - `none` sends only when the model lists it; otherwise omitted.
- * - `ultra` sends when listed; otherwise degrades to the highest listed
- *   strength level (`max` → … → `minimal`).
+ * - `ultra` never leaves DSH. It degrades to the highest available effective
+ *   ordinary strength level (`max` → … → `minimal`).
  * - Known strength levels send verbatim when listed or when the model thinks
  *   without a ladder (gateway decides); otherwise clamped up-then-down to
  *   the nearest listed level so a stale remembered value never 400s.
@@ -209,6 +210,7 @@ export function planReasoningEffort(
   requested: unknown,
   model: string,
   catalog: Pick<CatalogLike, 'thinks' | 'supportsEffort' | 'reasoningFor'>,
+  allowedEffectiveEfforts?: readonly string[],
 ): string | undefined {
   if (typeof requested !== 'string') return undefined
   const level = requested.trim().toLowerCase()
@@ -216,15 +218,30 @@ export function planReasoningEffort(
   const thinks = catalog.thinks?.(model) ?? false
   if (!thinks) return undefined
   const normalized = level === 'off' ? 'none' : level
-  const supports = (effort: string): boolean => catalog.supportsEffort?.(model, effort) ?? false
   const ladder = catalog.reasoningFor?.(model)?.efforts.map((effort) => effort.id)
   const ladderLess = ladder === undefined
+  const allowed = allowedEffectiveEfforts === undefined
+    ? undefined
+    : new Set(effectiveEffortsFor(allowedEffectiveEfforts) ?? [])
+  const supports = (effort: string): boolean => {
+    if (allowed !== undefined && !allowed.has(effort)) return false
+    return catalog.supportsEffort?.(model, effort) ?? false
+  }
 
   if (normalized === 'none') {
     return supports('none') ? 'none' : undefined
   }
+  if (normalized === 'ultra') {
+    if (ladder === undefined) return undefined
+    const ordinary = (STRENGTH_ORDER as readonly string[]).slice(0, -1)
+    for (let i = ordinary.length - 1; i >= 0; i--) {
+      const candidate = ordinary[i] as string
+      if (ladder.includes(candidate) && supports(candidate)) return candidate
+    }
+    return undefined
+  }
   if (!(STRENGTH_ORDER as readonly string[]).includes(normalized)) return undefined
-  if (supports(normalized) || ladderLess) return normalized
+  if (supports(normalized) || (ladderLess && allowed === undefined)) return normalized
   // Clamp a stale/foreign level up-then-down (pi-ai clamp order).
   const order = STRENGTH_ORDER as readonly string[]
   const index = order.indexOf(normalized as (typeof STRENGTH_ORDER)[number])
@@ -443,17 +460,37 @@ export class MagpieAdapter {
   }
 
   #resolveReasoning(provider: string, model: string, existingEffort?: string) {
-    const ladder = this.#catalog.reasoningFor?.(model)
+    const catalogLadder = this.#catalog.reasoningFor?.(model)
+    const ladder = catalogLadder === undefined
+      ? undefined
+      : { ...catalogLadder, efforts: catalogLadder.efforts.filter(({ id }) => id !== 'ultra') }
     const allowed = this.#resolveAllowedEfforts?.(provider, model)
-    if (ladder === undefined || allowed === undefined) return ladder
+    const existing = existingEffort?.trim().toLowerCase()
+    // A prepared call may need to retain a stale ultra selection long enough
+    // for DSH's validation. It is an internal compatibility entry only. The
+    // stream planner always projects it to an effective ordinary effort.
+    if (ladder === undefined) {
+      return existing === 'ultra' && this.#catalog.thinks?.(model)
+        ? { efforts: [{ id: 'ultra', name: 'Ultra' }], defaultEffort: 'ultra' }
+        : undefined
+    }
+    if (allowed === undefined) {
+      return existing === 'ultra'
+        ? { ...ladder, efforts: [...ladder.efforts, { id: 'ultra', name: 'Ultra' }] }
+        : ladder
+    }
 
-    const available = ladder.efforts.filter(({ id }) => allowed.includes(id))
+    const effectiveAllowed = new Set(effectiveEffortsFor(allowed) ?? [])
+    const available = ladder.efforts.filter(({ id }) => effectiveAllowed.has(id))
     const defaultEffort = available.some(({ id }) => id === ladder.defaultEffort) ? ladder.defaultEffort : available[0]?.id
     // DSH validates an existing selection again at call preparation. Retain
     // its exact, still-supported effort without advertising it for new picks.
-    const efforts = existingEffort === undefined
+    // A stale ultra entry is retained only on prepared calls for compatibility.
+    const efforts = existing === 'ultra'
+      ? [...available, { id: 'ultra', name: 'Ultra' }]
+      : existingEffort === undefined
       ? available
-      : ladder.efforts.filter(({ id }) => id === existingEffort || allowed.includes(id))
+      : ladder.efforts.filter(({ id }) => id === existing || effectiveAllowed.has(id))
     if (efforts.length === 0) return undefined
     return { efforts, ...(defaultEffort === undefined ? {} : { defaultEffort }) }
   }
@@ -477,8 +514,7 @@ export class MagpieAdapter {
   } {
     // DSH capability seam: exposing efforts lights up the session model
     // selector's reasoning picker; ids flow back as
-    // GenerateOptions.reasoningEffort and are forwarded verbatim by
-    // planReasoningEffort (gateway extensions `none`/`ultra` included).
+    // GenerateOptions.reasoningEffort and are planned by planReasoningEffort.
     // No `off` entry: omission keeps the gateway default (= defaultEffort).
     const image = this.#catalog.supportsImage?.(model) ?? this.#catalog.requiresResponsesApi?.(model) ?? false
     const ladder = this.#resolveReasoning(provider, model, existingEffort)
@@ -607,9 +643,15 @@ export class MagpieAdapter {
     speed: SessionControls['speed'],
   ): AsyncIterable<PiEvent> {
     // Single dispatch through `provider.stream` with our own clamped effort:
-    // gateway extensions (`none`/`ultra`) ride verbatim, known levels ride
-    // the ladder, and omission keeps the gateway default.
-    const reasoningEffort = planReasoningEffort(options.reasoningEffort, options.model, this.#catalog)
+    // `none` rides verbatim, stale `ultra` is projected to the effective
+    // ordinary ladder, known levels ride the ladder, and omission keeps the
+    // gateway default. The route allowlist applies to the wire plan too.
+    const reasoningEffort = planReasoningEffort(
+      options.reasoningEffort,
+      options.model,
+      this.#catalog,
+      this.#resolveAllowedEfforts?.(options.provider, options.model),
+    )
     // Attribution rides dsh-llm's own shape (`user-agent`:
     // `deepseek-harness/<version> (+url)`, the value `attributionHeaders()`
     // sends on the official adapters). Magpie names a client by its

@@ -56,7 +56,9 @@ export interface ReasoningEffortChoice {
 export declare function normalizeEffort(raw: unknown): string | undefined;
 /** Canonicalize an effort list: keep known spellings, dedupe, order canonically. */
 export declare function canonicalEfforts(values: readonly unknown[] | undefined): string[] | undefined;
-/** Build picker efforts for an allowlist (display order = none→minimal→…→ultra). */
+/** Project raw gateway modes into the DSH-visible effort ladder. */
+export declare function effectiveEffortsFor(efforts: readonly string[] | undefined): string[] | undefined;
+/** Build DSH picker efforts for an allowlist (display order = none→minimal→…→max). */
 export declare function effortsFor(efforts: readonly string[] | undefined): ReasoningEffortChoice[];
 /**
  * pi-ai `thinkingLevelMap` for an effort allowlist. `off: null` is

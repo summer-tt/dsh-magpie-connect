@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 import {
   ModelCatalog,
   defaultCachePath,
+  effectiveEffortsFor,
   fetchMagpieModels,
   type CatalogSnapshot,
   type MagpieModelEntry,
@@ -258,7 +259,10 @@ function toRow(id: string, entry: MagpieModelEntry | undefined): CandidateRow {
     image: entry?.image ?? false,
     responsesOnly: responsesOnlyFor(entry?.nativeEndpoints ?? []),
     reasoning: entry?.reasoning ?? false,
-    efforts: entry?.efforts ?? [],
+    // DSH only speaks the effective ladder; gateway-only modes such as `ultra`
+    // stay in the raw catalog entry but must not inflate the row's effort count
+    // or the reasoning chip rendered from it.
+    efforts: effectiveEffortsFor(entry?.efforts) ?? [],
   }
 }
 

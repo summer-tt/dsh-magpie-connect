@@ -284,7 +284,7 @@ for (const transport of transports) {
         assert.equal(call.body.service_tier, expectedTier)
         const effort = transport.endpoint === '/v1/responses'
           ? (call.body.reasoning as { effort: string }).effort : call.body.reasoning_effort
-        assert.equal(effort, 'ultra')
+        assert.equal(effort, 'high')
       })
     }
     assert.equal(calls.length, cases.length)
@@ -380,7 +380,7 @@ test('reasoning choices intersect the directory in directory order for the exact
   assert.equal((calls[0]?.body.reasoning as { effort: string }).effort, 'high')
 
   configured = ['ultra', 'medium', 'none']
-  assert.deepEqual(ladder()?.efforts.map(({ id }) => id), ['medium', 'ultra'])
+  assert.deepEqual(ladder()?.efforts.map(({ id }) => id), ['medium'])
   assert.equal(ladder()?.defaultEffort, 'medium')
 })
 
@@ -404,7 +404,7 @@ test('only prepared calls can retain an existing exact reasoning effort outside 
   assert.deepEqual(disjoint.model.reasoning?.efforts.map(({ id }) => id), ['medium'])
   assert.equal(disjoint.model.reasoning?.defaultEffort, undefined)
   assert.deepEqual(await finish(disjoint.stream(request({ reasoningEffort: 'medium' }))), { kind: 'stop' })
-  assert.equal((calls[0]?.body.reasoning as { effort: string }).effort, 'medium')
+  assert.equal(Object.hasOwn(calls[0]?.body ?? {}, 'reasoning'), false)
 
   existing = undefined
   assert.equal((await adapter.prepareCall(provider, model)).model.reasoning, undefined)

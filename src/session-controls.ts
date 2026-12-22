@@ -462,7 +462,8 @@ export class SessionControls {
   }
 
   allowedEfforts(provider: string, model: string): readonly string[] | undefined {
-    return this.#capabilities.get(routeKey({ provider, model }))?.efforts
+    const efforts = this.#capabilities.get(routeKey({ provider, model }))?.efforts
+    return efforts?.filter((effort) => effort !== 'ultra')
   }
 
   describeDraft(input: Route): DraftControls {
@@ -726,7 +727,14 @@ export class SessionControls {
 
   #efforts(route: SessionControlRoute): string[] {
     const { efforts } = route
-    return this.#options.catalogEfforts(route.model).filter((effort) => efforts === undefined || efforts.includes(effort))
+    return this.#options.catalogEfforts(route.model)
+      .filter((effort) => effort !== 'ultra' && (efforts === undefined || efforts.includes(effort)))
+  }
+
+  #viewReasoningEffort(route: SessionControlRoute, value: string | undefined): string | null {
+    if (value === undefined) return null
+    const efforts = this.#efforts(route)
+    return efforts.includes(value) ? value : efforts.at(-1) ?? null
   }
 
   #supportsBatch(agent: SessionControlsAgent, route: SessionControlRoute, efforts: readonly string[]): boolean {
@@ -775,7 +783,7 @@ export class SessionControls {
       }
       if (warning?.retained === retained) view.windowWarning = warning
     }
-    const reasoningEffort = agent.model.current()?.reasoningEffort ?? null
+    const reasoningEffort = this.#viewReasoningEffort(route, agent.model.current()?.reasoningEffort)
     return {
       ...view, batch: true, revision: revisionFor(agent, route, view, reasoningEffort, this.#generation),
       reasoningEffort, ...(runningEdits && { runningEdits: true }),

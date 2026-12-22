@@ -670,6 +670,44 @@ test('both model lists are sorted by displayName and fall back to id on a missin
   assert.equal(rows.find((row) => row.id === 'd')?.displayName, 'D/Delta')
 })
 
+test('model rows count only effective DSH efforts for ultra and ordinary ladders', async (t) => {
+  const body = {
+    data: [
+      {
+        id: 'ladder/ultra',
+        display_name: 'Ultra',
+        native_endpoints: ['/v1/responses'],
+        reasoning: true,
+        supported_reasoning_levels: [{ effort: 'ultra' }, { effort: 'high' }, { effort: 'low' }],
+      },
+      {
+        id: 'ladder/ordinary',
+        display_name: 'Ordinary',
+        native_endpoints: ['/v1/chat/completions'],
+        reasoning: true,
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
+      },
+    ],
+  }
+  const { server, origin } = await withServer(body)
+  t.after(() => server.close())
+  const ctx = stubContext()
+  apply(ctx, { baseUrl: origin, apiKey: 'test-key', refreshSeconds: 3600, dataDir: mkdtempSync(join(tmpdir(), 'magpie-efforts-')) })
+  await settled()
+
+  const listed = await callRoute(ctx.routes, MODELS_API, 'GET')
+  const rows = (listed.payload as { value: { models: Array<{ id: string; efforts: string[] }> } }).value.models
+  const ultra = rows.find((row) => row.id === 'ladder/ultra')
+  const ordinary = rows.find((row) => row.id === 'ladder/ordinary')
+  assert.deepEqual(ultra?.efforts, ['low', 'high'], 'ultra is not a DSH effort choice')
+  assert.deepEqual(ordinary?.efforts, ['low', 'medium', 'high'])
+
+  const found = await callRoute(ctx.routes, DISCOVER_API, 'POST', { baseUrl: origin, apiKey: 'test-key' })
+  const candidates = (found.payload as { value: { models: Array<{ id: string; efforts: string[] }> } }).value.models
+  assert.deepEqual(candidates.find((row) => row.id === 'ladder/ultra')?.efforts, ['low', 'high'])
+  assert.deepEqual(candidates.find((row) => row.id === 'ladder/ordinary')?.efforts, ['low', 'medium', 'high'])
+})
+
 test('discover asks the endpoint the form shows, not the saved one', async (t) => {
   const saved = await withServer(gatewayBody)
   const typed = await withServer({ data: [{ id: 'typed-only' }] })

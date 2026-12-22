@@ -113,7 +113,7 @@ test('resolveModel declares limits, modalities and the reasoning picker', () => 
   assert.deepEqual(spark.reasoning?.efforts.map((e) => e.id), ['minimal', 'low', 'medium', 'high', 'xhigh'])
   assert.equal(spark.reasoning?.defaultEffort, 'medium')
   const terra = adapter.resolveModel('p', 'codex/gpt-5.6-terra')
-  assert.ok(terra.reasoning?.efforts.some((e) => e.id === 'ultra'), 'ultra is exposed')
+  assert.deepEqual(terra.reasoning?.efforts.map((e) => e.id), ['low', 'medium', 'high', 'xhigh', 'max'])
 })
 
 test('planReasoningEffort omits for non-reasoning models and unknown values', () => {
@@ -140,14 +140,26 @@ test('planReasoningEffort handles none/off (explicit disable only when listed)',
   assert.equal(planReasoningEffort('none', 'withoutNone', catalog), undefined)
 })
 
-test('planReasoningEffort forwards ultra when listed, else degrades to max', () => {
+test('planReasoningEffort projects ultra onto the highest effective ordinary effort', () => {
   const catalog = catalogStub({
     terra: { reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-    plain: { reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    xhighOnly: { reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh', 'ultra'] },
+    ladderless: { reasoning: true },
+    noEffort: { reasoning: true, efforts: [] },
   })
-  assert.equal(planReasoningEffort('ultra', 'terra', catalog), 'ultra')
-  assert.equal(planReasoningEffort('ULTRA', 'terra', catalog), 'ultra')
-  assert.equal(planReasoningEffort('ultra', 'plain', catalog), 'max')
+  assert.equal(planReasoningEffort('ultra', 'terra', catalog), 'max')
+  assert.equal(planReasoningEffort('ULTRA', 'xhighOnly', catalog), 'xhigh')
+  assert.equal(planReasoningEffort('ultra', 'ladderless', catalog), undefined)
+  assert.equal(planReasoningEffort('ultra', 'noEffort', catalog), undefined)
+})
+
+test('planReasoningEffort applies the route allowlist to ultra and ordinary levels', () => {
+  const catalog = catalogStub({
+    terra: { reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+  })
+  assert.equal(planReasoningEffort('ultra', 'terra', catalog, ['low', 'xhigh']), 'xhigh')
+  assert.equal(planReasoningEffort('max', 'terra', catalog, ['low', 'xhigh']), 'xhigh')
+  assert.equal(planReasoningEffort('ultra', 'terra', catalog, ['ultra']), undefined)
 })
 
 test('planReasoningEffort clamps stale levels up-then-down instead of 400ing', () => {
@@ -272,7 +284,7 @@ test('a length finish is surfaced honestly (no auto-continuation)', async () => 
   assert.deepEqual((finishOf(chunks) as { reason: unknown }).reason, { kind: 'max-tokens' })
 })
 
-test('thinking levels forward verbatim (none/ultra included)', async () => {
+test('thinking levels project stale ultra while preserving none', async () => {
   const seen: SeenCall[] = []
   const catalog = catalogStub({
     terra: { image: false, reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], responses: true },
@@ -280,9 +292,43 @@ test('thinking levels forward verbatim (none/ultra included)', async () => {
   })
   const adapter = testAdapter(catalog, { providerOverride: cannedProvider([textLeg('hi', 'stop'), textLeg('hi', 'stop')], seen) })
   await collectChunks(adapter, streamOptions({ model: 'terra', reasoningEffort: 'ultra' }))
-  assert.equal(seen[0]?.reasoningEffort, 'ultra')
+  assert.equal(seen[0]?.reasoningEffort, 'max')
+  assert.notEqual(seen[0]?.reasoningEffort, 'ultra')
   await collectChunks(adapter, streamOptions({ model: 'qwen', reasoningEffort: 'none' }))
   assert.equal(seen[1]?.reasoningEffort, 'none')
+})
+
+test('route allowlist constrains both the picker and the outbound ultra projection', async () => {
+  const seen: SeenCall[] = []
+  const catalog = catalogStub({
+    terra: { image: false, reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+  })
+  const adapter = testAdapter(catalog, {
+    providerOverride: cannedProvider([textLeg('hi', 'stop')], seen),
+    resolveAllowedEfforts: () => ['low', 'xhigh'],
+  })
+  assert.deepEqual(adapter.resolveModel('dsh-magpie-connect', 'terra').reasoning?.efforts.map(({ id }) => id), ['low', 'xhigh'])
+  await collectChunks(adapter, streamOptions({ model: 'terra', reasoningEffort: 'ultra' }))
+  assert.equal(seen[0]?.reasoningEffort, 'xhigh')
+  assert.notEqual(seen[0]?.reasoningEffort, 'ultra')
+})
+
+test('prepared calls retain stale ultra internally while planning its effective wire effort', async () => {
+  const seen: SeenCall[] = []
+  const catalog = catalogStub({
+    terra: { image: false, reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+  })
+  const adapter = testAdapter(catalog, {
+    providerOverride: cannedProvider([textLeg('hi', 'stop')], seen),
+    resolveAllowedEfforts: () => ['low', 'xhigh'],
+    resolveInitiatorReasoningEffort: () => 'ultra',
+  })
+  const prepared = await adapter.prepareCall('dsh-magpie-connect', 'terra')
+  assert.deepEqual(prepared.model.reasoning?.efforts.map(({ id }) => id), ['low', 'xhigh', 'ultra'])
+  for await (const _chunk of prepared.stream(streamOptions({ model: 'terra', reasoningEffort: 'ultra' }))) {
+    // Drain the stream to observe the provider payload.
+  }
+  assert.equal(seen[0]?.reasoningEffort, 'xhigh')
 })
 
 test('host maxTokens passes through uncapped, missing falls back to the model limit', async () => {
