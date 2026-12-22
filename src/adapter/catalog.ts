@@ -96,9 +96,15 @@ export function canonicalEfforts(values: readonly unknown[] | undefined): string
   return EFFORT_ORDER.filter((level) => out.includes(level))
 }
 
-/** Build picker efforts for an allowlist (display order = none→minimal→…→ultra). */
+/** Project raw gateway modes into the DSH-visible effort ladder. */
+export function effectiveEffortsFor(efforts: readonly string[] | undefined): string[] | undefined {
+  if (efforts === undefined) return undefined
+  return EFFORT_ORDER.filter((level) => level !== 'ultra' && efforts.includes(level))
+}
+
+/** Build DSH picker efforts for an allowlist (display order = none→minimal→…→max). */
 export function effortsFor(efforts: readonly string[] | undefined): ReasoningEffortChoice[] {
-  const allowed = new Set(efforts ?? [])
+  const allowed = new Set(effectiveEffortsFor(efforts) ?? [])
   return EFFORT_ORDER.filter((level) => allowed.has(level)).map((level) => {
     const label = EFFORT_LABELS[level] ?? { name: level, description: '' }
     return { id: level, name: label.name, description: label.description }
@@ -679,7 +685,7 @@ export class ModelCatalog {
    */
   reasoningFor(model: string): { efforts: ReasoningEffortChoice[]; defaultEffort: string } | undefined {
     const entry = this.#entryFor(model)
-    const efforts = entry?.efforts
+    const efforts = effectiveEffortsFor(entry?.efforts)
     if (!entry?.reasoning) return undefined
     if (efforts !== undefined && efforts.length > 0) {
       const mid = efforts[Math.floor(efforts.length / 2)] ?? 'medium'
@@ -704,8 +710,8 @@ export class ModelCatalog {
   supportsEffort(model: string, effort: string): boolean {
     const entry = this.#entryFor(model)
     if (!entry?.reasoning) return false
-    if (!entry.efforts || entry.efforts.length === 0) return true // ladder-less: upstream accepts, picker hidden
-    return entry.efforts.includes(effort)
+    if (!entry.efforts || entry.efforts.length === 0) return effort !== 'ultra' // ladder-less: upstream accepts ordinary efforts, picker hidden
+    return effectiveEffortsFor(entry.efforts)?.includes(effort) ?? false
   }
 
   /**

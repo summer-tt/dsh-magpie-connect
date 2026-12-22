@@ -5,6 +5,7 @@ import {
   decodeMagpieModels,
   decodeModel,
   displayNameFor,
+  effectiveEffortsFor,
   effortsFor,
   fetchMagpieModels,
   ModelCatalog,
@@ -168,8 +169,14 @@ test('thinkingLevelMapFor covers only the pi-ai ladder (none/ultra stay out)', (
   assert.equal(thinkingLevelMapFor(undefined).max, null)
 })
 
-test('effortsFor builds the picker ladder in canonical order', () => {
-  assert.deepEqual(effortsFor(['ultra', 'high', 'none', 'low']).map((effort) => effort.id), ['none', 'low', 'high', 'ultra'])
+test('effectiveEffortsFor keeps ordinary levels and none while stripping ultra', () => {
+  assert.deepEqual(effectiveEffortsFor(['ultra', 'high', 'none', 'low']), ['none', 'low', 'high'])
+  assert.deepEqual(effectiveEffortsFor(['low', 'medium', 'high']), ['low', 'medium', 'high'])
+  assert.deepEqual(effectiveEffortsFor(undefined), undefined)
+})
+
+test('effortsFor builds the DSH picker ladder without ultra', () => {
+  assert.deepEqual(effortsFor(['ultra', 'high', 'none', 'low']).map((effort) => effort.id), ['none', 'low', 'high'])
   assert.deepEqual(effortsFor(undefined), [])
 })
 
@@ -269,11 +276,60 @@ test('ModelCatalog exposes the live list with per-model metadata', async () => {
     assert.deepEqual(spark?.efforts.map((effort) => effort.id), ['minimal', 'low', 'medium', 'high', 'xhigh'])
     assert.equal(spark?.defaultEffort, 'medium')
     const terra = catalog.reasoningFor('codex/gpt-5.6-terra')
-    assert.deepEqual(terra?.efforts.map((effort) => effort.id), ['low', 'ultra'])
+    assert.deepEqual(catalog.getEntry('codex/gpt-5.6-terra')?.efforts, ['low', 'ultra'])
+    assert.deepEqual(terra?.efforts.map((effort) => effort.id), ['low'])
+    assert.equal(catalog.supportsEffort('codex/gpt-5.6-terra', 'low'), true)
+    assert.equal(catalog.supportsEffort('codex/gpt-5.6-terra', 'ultra'), false)
     assert.equal(catalog.reasoningFor('vercel/openai/gpt-4.1'), undefined)
     assert.equal(catalog.contextWindowFor('vercel/openai/gpt-4.1'), 1047576)
     assert.equal(catalog.maxTokensFor('codex/gpt-5.6-terra'), 128000)
     assert.equal(catalog.snapshot().status, 'ready')
+  } finally {
+    catalog.stop()
+  }
+})
+
+test('effective reasoning projection is independent of provider and model ids', () => {
+  const rows = [
+    {
+      id: 'codex/ultra-model',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'low' }, { effort: 'ultra' }],
+    },
+    {
+      id: 'group/ultra-model',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'ultra' }],
+    },
+    {
+      id: 'arbitrary-provider/ultra-model',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'none' }, { effort: 'ultra' }],
+    },
+    {
+      id: 'arbitrary-provider/plain-model',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }],
+    },
+    {
+      id: 'group/ladderless-model',
+      reasoning: true,
+    },
+  ]
+  const catalog = new ModelCatalog({ baseUrl: 'https://gateway.test/v1' })
+  catalog.adoptDirectory(decodeMagpieModels({ data: rows }))
+  try {
+    assert.deepEqual(catalog.getEntry('codex/ultra-model')?.efforts, ['low', 'ultra'])
+    assert.deepEqual(catalog.reasoningFor('codex/ultra-model')?.efforts.map((effort) => effort.id), ['low'])
+    assert.deepEqual(catalog.reasoningFor('group/ultra-model')?.efforts.map((effort) => effort.id), ['medium'])
+    assert.deepEqual(catalog.reasoningFor('arbitrary-provider/ultra-model')?.efforts.map((effort) => effort.id), ['none'])
+    assert.deepEqual(catalog.reasoningFor('arbitrary-provider/plain-model')?.efforts.map((effort) => effort.id), ['low', 'medium'])
+    for (const model of ['codex/ultra-model', 'group/ultra-model', 'arbitrary-provider/ultra-model']) {
+      assert.equal(catalog.supportsEffort(model, 'ultra'), false)
+    }
+    assert.equal(catalog.supportsEffort('arbitrary-provider/plain-model', 'medium'), true)
+    assert.equal(catalog.supportsEffort('group/ladderless-model', 'low'), true)
+    assert.equal(catalog.supportsEffort('group/ladderless-model', 'ultra'), false)
   } finally {
     catalog.stop()
   }
@@ -291,7 +347,10 @@ test('ModelCatalog falls back to the static snapshot while the gateway is down',
   assert.equal(catalog.decision('unknown-model').allowed, false)
   assert.equal(catalog.snapshot().status, 'pending')
   assert.equal(catalog.thinks('codex/gpt-5.6-terra'), true)
-  assert.deepEqual(catalog.reasoningFor('codex/gpt-5.6-terra')?.efforts.map((e) => e.id), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+  assert.deepEqual(staticMagpieModels.find((entry) => entry.id === 'codex/gpt-5.6-terra')?.efforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+  assert.deepEqual(catalog.reasoningFor('codex/gpt-5.6-terra')?.efforts.map((e) => e.id), ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(catalog.supportsEffort('codex/gpt-5.6-terra', 'ultra'), false)
+  assert.deepEqual(catalog.reasoningFor('codex/gpt-6-luna')?.efforts.map((e) => e.id), ['low', 'medium', 'high', 'xhigh', 'max'])
   // Snapshot rows have no gateway group, so they use the id's first segment
   // as the group and retain their curated model name.
   assert.equal(staticMagpieModels.find((entry) => entry.id === 'codex/gpt-6-luna')?.displayName, 'Codex/GPT-6-Luna')
